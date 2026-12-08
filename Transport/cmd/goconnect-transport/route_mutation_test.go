@@ -162,16 +162,14 @@ func TestInitialJournalFailureDoesNotBlockLaterSessions(t *testing.T) {
 	}
 }
 
-func TestIPv6DiscoveryFailureStopsDirectRouteInstallation(t *testing.T) {
-	state := transparentState{Device: "utun100", State: "starting"}
-	dir := recoveryFixture(t, state)
-	err := ensureTransparentDirectRoutesWith(filepath.Join(dir, "state.json"), &state, originalNetwork{Interface: "en0", Gateway: "192.168.1.1"}, func(name string, args ...string) ([]byte, error) {
+func TestIPv6DiscoveryFailureDoesNotProduceADirectRoutePlan(t *testing.T) {
+	routes, err := transparentDirectRoutes(originalNetwork{Interface: "en0", Gateway: "192.168.1.1"}, func(name string, args ...string) ([]byte, error) {
 		if name != "/usr/sbin/netstat" || !reflect.DeepEqual(args, []string{"-rn", "-f", "inet6"}) {
 			t.Fatal("mutation continued after unknown IPv6 state", name, args)
 		}
 		return nil, context.DeadlineExceeded
 	})
-	if !errors.Is(err, context.DeadlineExceeded) || len(state.Routes) != 0 {
-		t.Fatal(state, err)
+	if !errors.Is(err, context.DeadlineExceeded) || len(routes) != 0 {
+		t.Fatal(routes, err)
 	}
 }

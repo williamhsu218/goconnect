@@ -18,7 +18,7 @@ def digest(path):
 
 def load_lock(path):
     lock = json.loads(path.read_text())
-    if (lock["version"] != "1.19.34" or lock["buildVersion"] != "v1.19.34-goconnect1"
+    if (lock["version"] != "1.19.34" or lock["buildVersion"] != "v1.19.34-goconnect2"
             or lock["url"] != "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v1.19.34"
             or lock["tags"] != ["with_gvisor"]):
         raise ValueError("Unexpected Mihomo source/build identity")
@@ -55,7 +55,8 @@ def main():
     subprocess.run(["go", "mod", "verify"], cwd=source, env=env, check=True)
     # Verify resolver selection, OS fallback behavior and per-socket TCP configuration.
     subprocess.run(["go", "test", "-tags", "with_gvisor", "./tunnel", "./component/process",
-                    "./component/dialer", "./rules/common", "./rules", "-run", "^TestGoConnect", "-count=1"],
+                    "./component/dialer", "./rules/common", "./rules", "./adapter/outbound",
+                    "./listener/sing_tun", "-run", "^TestGoConnect", "-count=1"],
                    cwd=source, env=env, check=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     flags = "-s -w -X github.com/metacubex/mihomo/constant.Version=" + lock["buildVersion"]

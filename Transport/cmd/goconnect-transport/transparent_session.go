@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -194,6 +195,12 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 			}
 		}
 	})
+	exitLog.stage = "network"
+	directRoutes, e := transparentDirectRoutes(original, routeCommand)
+	if e != nil {
+		return exitLog.fail("network_query_failed", e)
+	}
+	r.originalIPv4Only = len(directRoutes) == 1 && directRoutes[0].Prefix == "0.0.0.0/0"
 	exitLog.stage = "config"
 	if r.Company != nil {
 		if e = validateCompanyReservation(r, local, ts); e != nil {
@@ -339,7 +346,15 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 					}
 				}
 				exitLog.stage = "routing"
-				if e = ensureTransparentDirectRoutesWith(statePath, state, original, routeCommand); e != nil {
+				scopes, e := transparentDirectRoutes(original, routeCommand)
+				if e != nil {
+					return exitLog.fail("network_query_failed", e)
+				}
+				if !slices.Equal(directRoutes, scopes) {
+					exitLog.capture("network_changed", nil, diagnosticDetails{ExpectedInterface: original.Interface, GatewayChanged: true})
+					return errPhysicalNetworkChanged
+				}
+				if e = ensureTransparentDirectRoutes(statePath, state, directRoutes, routeCommand); e != nil {
 					return e
 				}
 				for _, prefix := range transparentCapturePrefixes(r.ProbeOnly) {
@@ -359,11 +374,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 					exitLog.capture("gateway_changed", nil, diagnosticDetails{ExpectedInterface: original.Interface})
 					return errors.New("接管路由后 VPN 网关绕行失效，已停止连接")
 				}
-				scopes, e := transparentDirectRoutes(original, routeCommand)
-				if e != nil {
-					return exitLog.fail("network_query_failed", e)
-				}
-				connection.required = append(append([]transparentRoute{}, state.Routes...), scopes...)
+				connection.required = append(append([]transparentRoute{}, state.Routes...), directRoutes...)
 				exitLog.stage = "routing"
 				if details, err := verifyTransparentRoutePlan(connection.required, routeCommand); err != nil {
 					exitLog.capture("route_missing", err, details)

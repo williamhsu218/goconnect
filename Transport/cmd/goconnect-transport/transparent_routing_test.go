@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,7 @@ func TestTransparentRoutingModes(t *testing.T) {
 		r := routeRequest{TransparentRouting: true, LiveRouting: true, RoutingMode: mode, AppPaths: []string{"/Applications/Selected.app"}, SOCKSPort: 12345, Token: strings.Repeat("x", 40)}
 		cfg := makeTransparentConfig(r, "utun100", 12346, originalNetwork{Interface: "en0", Gateway: "192.168.31.1"}, nil, tailscaleBypass{})
 		tun := cfg["tun"].(map[string]any)
-		if tun["auto-route"] != false || cfg["find-process-mode"] != "strict" {
+		if tun["auto-route"] != false || tun["disable-icmp-forwarding"] != true || cfg["find-process-mode"] != "strict" {
 			t.Fatal("unexpected capture or process policy")
 		}
 		rules := cfg["rules"].([]string)
@@ -27,6 +28,19 @@ func TestTransparentRoutingModes(t *testing.T) {
 		if proxies[1]["interface-name"] != "en0" || proxies[0]["server"] != "127.0.0.1" {
 			t.Fatal("egress loop protection lost")
 		}
+	}
+}
+
+func TestIPv4OnlyPolicyKeepsTunnelAndTailnetDualStack(t *testing.T) {
+	ts := tailscaleBypass{Interfaces: []string{"utun4"}, Prefixes: []netip.Prefix{tailnetIPv4, tailnetIPv6}}
+	r := routeRequest{RoutingMode: modeGlobal, originalIPv4Only: true}
+	cfg := makeTransparentConfig(r, "utun100", 12346, originalNetwork{Interface: "en0"}, nil, ts)
+	proxies := cfg["proxies"].([]map[string]any)
+	if proxies[1]["name"] != "OriginalNetwork" || proxies[1]["ip-version"] != "ipv4" || proxies[1]["interface-name"] != "en0" {
+		t.Fatal("OriginalNetwork ignored native address family", proxies[1])
+	}
+	if cfg["ipv6"] != true || proxies[0]["ip-version"] != nil || proxies[2]["ip-version"] != nil || proxies[2]["interface-name"] != "utun4" {
+		t.Fatal("physical IPv4 policy altered tunnel or tailnet egress")
 	}
 }
 func TestTransparentProbeCannotCaptureDefaultRoutes(t *testing.T) {

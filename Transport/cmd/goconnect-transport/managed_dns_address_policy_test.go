@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,15 +77,29 @@ type addressPolicyDNS struct {
 
 func newAddressPolicyDNS(t *testing.T, address string) *addressPolicyDNS {
 	t.Helper()
-	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+	var tcp net.Listener
+	var listener net.PacketConn
+	var err error
+	// Darwin allocates TCP and UDP ports independently. Keep both sockets
+	// open once a shared loopback port is available.
+	for attempt := 0; attempt < 8; attempt++ {
+		tcp, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener, err = net.ListenPacket("udp4", tcp.Addr().String())
+		if err == nil {
+			break
+		}
+		tcp.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tcp.Close() })
-	listener, err := net.ListenPacket("udp4", tcp.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { listener.Close() })
 	f := &addressPolicyDNS{address: netip.MustParseAddr(address), port: listener.LocalAddr().(*net.UDPAddr).Port}
 	answer := func(wire []byte) []byte {

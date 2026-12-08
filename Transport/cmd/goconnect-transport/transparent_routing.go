@@ -156,10 +156,17 @@ func transparentCapturePrefixes(probe bool) []string {
 func makeTransparentConfig(r routeRequest, device string, port uint16, original originalNetwork, local []localNetworkRoute, ts tailscaleBypass) map[string]any {
 	c := makeSharedCompanyConfig(r, device, port)
 	c["find-process-mode"] = "strict"
+	// ICMP has no SOCKS5 egress. Mihomo's raw forwarding skips these rules and
+	// can send an echo back into the same capture route. The pinned core drops it.
+	c["tun"].(map[string]any)["disable-icmp-forwarding"] = true
 	// Explicit interface binding prevents DIRECT traffic entering our own TUN.
+	direct := map[string]any{"name": "OriginalNetwork", "type": "direct", "interface-name": original.Interface}
+	if r.originalIPv4Only {
+		direct["ip-version"] = "ipv4"
+	}
 	c["proxies"] = []map[string]any{
 		{"name": "GoConnect", "type": "socks5", "server": "127.0.0.1", "port": r.SOCKSPort, "username": "goconnect", "password": r.Token, "udp": true},
-		{"name": "OriginalNetwork", "type": "direct", "interface-name": original.Interface},
+		direct,
 	}
 	rules := []string{"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve", "DOMAIN-SUFFIX,local,OriginalNetwork"}
 	// More-specific system routes normally bypass the TUN entirely. Preserve
@@ -478,9 +485,6 @@ func nativeIPv6Gateway(table []byte, iface string) string {
 	}
 	return ""
 }
-func ensureTransparentDirectRoutes(path string, state *transparentState, original originalNetwork) error {
-	return ensureTransparentDirectRoutesWith(path, state, original, systemCommand)
-}
 func transparentDirectRoutes(original originalNetwork, command func(string, ...string) ([]byte, error)) ([]transparentRoute, error) {
 	prefix := "0.0.0.0/0"
 	if gatewayTableFamily(original.Gateway) == "inet6" {
@@ -498,11 +502,7 @@ func transparentDirectRoutes(original originalNetwork, command func(string, ...s
 	}
 	return routes, nil
 }
-func ensureTransparentDirectRoutesWith(path string, state *transparentState, original originalNetwork, command func(string, ...string) ([]byte, error)) error {
-	routes, err := transparentDirectRoutes(original, command)
-	if err != nil {
-		return err
-	}
+func ensureTransparentDirectRoutes(path string, state *transparentState, routes []transparentRoute, command func(string, ...string) ([]byte, error)) error {
 	for _, r := range routes {
 		family := "inet"
 		if routeFamily(r.Prefix) == "-inet6" {
@@ -512,7 +512,7 @@ func ensureTransparentDirectRoutesWith(path string, state *transparentState, ori
 		if err != nil {
 			return err
 		}
-		if scopedDefaultInTable(table, original, r.Gateway) {
+		if scopedDefaultInTable(table, originalNetwork{Interface: r.Interface}, r.Gateway) {
 			continue
 		} // preserve pre-existing system/VPN scoped routes
 		if err = addTransparentRouteWith(path, state, r, command); err != nil {

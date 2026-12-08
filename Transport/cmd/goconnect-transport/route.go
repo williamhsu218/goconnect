@@ -41,6 +41,7 @@ type routeRequest struct {
 	systemLAN        []localNetworkRoute
 	systemDNS        []netip.Addr
 	managedDNS       *managedDNSPlan
+	originalIPv4Only bool         // Derived from the physical egress routes, never from session JSON.
 	LiveRouting      bool         `json:"liveRouting,omitempty"`
 	DirectDomains    []domainRule `json:"directDomains,omitempty"`
 	OwnerPID         int          `json:"ownerPID"`

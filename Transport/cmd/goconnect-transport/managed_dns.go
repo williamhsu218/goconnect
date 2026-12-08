@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -172,21 +173,12 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 	policy := map[string]any{}
 	// System mDNS and more-specific supplemental resolvers retain priority in
 	// macOS. These policies also preserve private queries received by the TUN.
-	for _, domain := range []string{"local", "lan", "home.arpa", "internal", "in-addr.arpa", "ip6.arpa"} {
+	nativeZones := []string{"local", "lan", "home.arpa", "internal", "in-addr.arpa", "ip6.arpa"}
+	for _, domain := range nativeZones {
 		policy["+."+domain] = direct
 	}
 	// A single-label hostname is a local name, never a public lookup.
 	policy["*"] = direct
-	for _, rule := range r.DirectDomains {
-		if _, ip := directIPPrefix(rule.Domain); ip {
-			continue
-		}
-		key := rule.Domain
-		if rule.IncludeSubdomains {
-			key = "+." + key
-		}
-		policy[key] = direct
-	}
 	privateResolvers := map[string]nativeResolver{}
 	for _, resolver := range p.resolvers {
 		// DHCP search suffixes are explicit native DNS context too. Preserve
@@ -199,6 +191,41 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 			if !exists || resolver.order < previous.order || (resolver.order == previous.order && previous.scoped && !resolver.scoped) {
 				privateResolvers[domain] = resolver
 			}
+		}
+	}
+	for domain := range privateResolvers {
+		nativeZones = append(nativeZones, domain)
+	}
+	if r.Company != nil {
+		nativeZones = append(nativeZones, r.Company.Domains...)
+	}
+	// The listener is shared by all apps. Filter only explicit direct domains;
+	// the selected outbound enforces IPv4 for process-based direct traffic.
+	ipv4Direct := direct
+	if r.originalIPv4Only {
+		ipv4Direct = make([]string, len(direct))
+		for i, endpoint := range direct {
+			separator := "#"
+			if strings.Contains(endpoint, "#") {
+				separator = "&"
+			}
+			ipv4Direct[i] = endpoint + separator + "disable-ipv6=true"
+		}
+	}
+	for _, rule := range r.DirectDomains {
+		if _, ip := directIPPrefix(rule.Domain); ip {
+			continue
+		}
+		key := rule.Domain
+		if rule.IncludeSubdomains {
+			key = "+." + key
+		}
+		if r.originalIPv4Only && !slices.ContainsFunc(nativeZones, func(zone string) bool {
+			return rule.Domain == zone || strings.HasSuffix(rule.Domain, "."+zone)
+		}) {
+			policy[key] = ipv4Direct
+		} else {
+			policy[key] = direct
 		}
 	}
 	for domain, resolver := range privateResolvers {

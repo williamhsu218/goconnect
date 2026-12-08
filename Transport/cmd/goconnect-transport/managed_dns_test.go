@@ -436,6 +436,61 @@ func TestManagedDNSWhitelistAndGlobalPoliciesDiffer(t *testing.T) {
 	}
 }
 
+func TestLiveManagedDNSIPv4OnlyFiltersExplicitDirectDomains(t *testing.T) {
+	if os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
+		t.Skip("packaged runtime required")
+	}
+	native := newAddressPolicyDNS(t, "192.0.2.53")
+	native.dual.Store(true)
+	base := nativeResolver{servers: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, port: native.port}
+	private := base
+	private.domain = "office.example"
+	for _, mode := range []string{modeGlobal, modeWhitelist} {
+		t.Run(mode, func(t *testing.T) {
+			port, _ := freePort()
+			api, _ := freePort()
+			r := routeRequest{
+				RoutingMode: mode, originalIPv4Only: true,
+				managedDNS: &managedDNSPlan{port: port, resolvers: []nativeResolver{base, private}},
+				DirectDomains: []domainRule{
+					{Domain: "direct.example", IncludeSubdomains: true},
+					{Domain: "exact.example"},
+					{Domain: "files.office.example"},
+					{Domain: "router.home.arpa"},
+				},
+			}
+			cfg := makeTransparentConfig(r, "utun99", api, originalNetwork{Interface: "lo0"}, nil, tailscaleBypass{})
+			// A loopback upstream replaces the proxy transport, so both modes
+			// can exercise their actual DNS policy without external traffic.
+			cfg["dns"].(map[string]any)["nameserver"] = base.upstreams("lo0")
+			startManagedDNSCore(t, cfg, port)
+			for _, network := range []string{"udp4", "tcp4"} {
+				for _, host := range []string{"www.direct.example", "exact.example"} {
+					before := native.queries.Load()
+					aaaa, err := queryManagedDNSType(port, host, network, dnsmessage.TypeAAAA)
+					if err != nil || aaaa.RCode != dnsmessage.RCodeSuccess || len(aaaa.Answers) != 0 || native.queries.Load() != before {
+						t.Fatal("direct AAAA must return NODATA without upstream dialing", network, host, aaaa, err)
+					}
+					a, err := queryManagedDNSType(port, host, network, dnsmessage.TypeA)
+					if err != nil || len(a.Answers) != 1 || a.Answers[0].Header.Type != dnsmessage.TypeA {
+						t.Fatal("direct domain lost its IPv4 answer", network, host, a, err)
+					}
+				}
+				preserved := []string{"files.office.example", "router.home.arpa"}
+				if mode == modeGlobal {
+					preserved = append(preserved, "api.protected.example", "sub.exact.example")
+				}
+				for _, host := range preserved {
+					aaaa, err := queryManagedDNSType(port, host, network, dnsmessage.TypeAAAA)
+					if err != nil || len(aaaa.Answers) != 1 || aaaa.Answers[0].Header.Type != dnsmessage.TypeAAAA {
+						t.Fatal("IPv4-only physical egress altered an unrelated AAAA answer", network, host, aaaa, err)
+					}
+				}
+			}
+		})
+	}
+}
+
 type whitelistDNSProxyFixture struct {
 	target string
 	seen   chan string

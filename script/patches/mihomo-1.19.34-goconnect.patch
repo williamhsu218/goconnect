@@ -1062,3 +1062,89 @@
 +		})
 +	}
 +}
+--- a/listener/sing_tun/prepare.go
++++ b/listener/sing_tun/prepare.go
+@@ -18,7 +18,12 @@
+ func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
+ 	switch network {
+ 	case N.NetworkICMP: // our fork only send those type to PrepareConnection now
+-		if h.DisableICMPForwarding || h.skipPingForwardingByAddr(destination.Addr) { // skip if ICMP handling is disabled or other condition
++		if h.DisableICMPForwarding {
++			// GoConnect's SOCKS egress carries TCP/UDP only. Do not open a raw
++			// socket that can route back into the capture TUN or fake an echo.
++			return nil, tun.ErrDrop
++		}
++		if h.skipPingForwardingByAddr(destination.Addr) {
+ 			log.Infoln("[ICMP] %s %s --> %s using fake ping echo", network, source, destination)
+ 			return nil, nil
+ 		}
+--- a/adapter/outbound/direct.go
++++ b/adapter/outbound/direct.go
+@@ -57,6 +57,11 @@
+ 		}
+ 		metadata.DstIP = ip
+ 	}
++	if d.prefer == C.IPv4Only && !metadata.DstIP.Unmap().Is4() {
++		// An already-resolved UDP address skips the lookup above. Enforce
++		// the outbound family before an IPv6 socket can be opened.
++		return resolver.ErrIPVersion
++	}
+ 	return nil
+ }
+ 
+--- /dev/null
++++ b/listener/sing_tun/go_connect_icmp_test.go
+@@ -0,0 +1,23 @@
++package sing_tun
++
++import (
++	"errors"
++	"net/netip"
++	"testing"
++	"time"
++
++	tun "github.com/metacubex/sing-tun"
++	M "github.com/metacubex/sing/common/metadata"
++	N "github.com/metacubex/sing/common/network"
++)
++
++func TestGoConnectDisabledICMPDropsWithoutAnEcho(t *testing.T) {
++	handler := &ListenerHandler{DisableICMPForwarding: true}
++	for _, address := range []string{"192.0.2.42", "2001:db8::42"} {
++		destination := M.SocksaddrFrom(netip.MustParseAddr(address), 0)
++		action, err := handler.PrepareConnection(N.NetworkICMP, M.Socksaddr{}, destination, nil, time.Second)
++		if action != nil || !errors.Is(err, tun.ErrDrop) {
++			t.Fatalf("captured echo for %s was not dropped: action=%v err=%v", address, action, err)
++		}
++	}
++}
+--- /dev/null
++++ b/adapter/outbound/go_connect_direct_test.go
+@@ -0,0 +1,27 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestGoConnectIPv4DirectUDPRejectsAlreadyResolvedIPv6(t *testing.T) {
++	ipv4Direct := NewDirectWithOption(DirectOption{BasicOption: BasicOption{IPVersion: C.IPv4Only}})
++	for _, address := range []string{"192.0.2.42", "::ffff:192.0.2.42", "2001:db8::42"} {
++		ip := netip.MustParseAddr(address)
++		metadata := &C.Metadata{DstIP: ip}
++		err := ipv4Direct.ResolveUDP(context.Background(), metadata)
++		if ip.Unmap().Is4() && err != nil || ip.Is6() && !ip.Is4In6() && !errors.Is(err, resolver.ErrIPVersion) {
++			t.Fatalf("unexpected address family result for %s: %v", ip, err)
++		}
++	}
++	metadata := &C.Metadata{DstIP: netip.MustParseAddr("2001:db8::42")}
++	if err := NewDirect().ResolveUDP(context.Background(), metadata); err != nil {
++		t.Fatal("dual-stack direct lost native IPv6", err)
++	}
++}

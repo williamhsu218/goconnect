@@ -65,18 +65,23 @@ func TestLiveCoreGlobalLookupMissTLSRegression(t *testing.T) {
 			defer func() { cmd.Process.Kill(); cmd.Wait() }()
 			api := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
 			defer api.CloseIdleConnections()
+			inboundAddress := fmt.Sprintf("127.0.0.1:%d", inbound)
 			ready := false
 			for i := 0; i < 60; i++ {
 				if liveRulesReady(api, control, token, 1) {
-					ready = true
-					break
+					conn, err := net.DialTimeout("tcp4", inboundAddress, 50*time.Millisecond)
+					if err == nil {
+						conn.Close()
+						ready = true
+						break
+					}
 				}
 				time.Sleep(50 * time.Millisecond)
 			}
 			if !ready {
 				t.Fatal("core not ready")
 			}
-			dialer, _ := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", inbound), nil, &net.Dialer{Timeout: time.Second})
+			dialer, _ := proxy.SOCKS5("tcp", inboundAddress, nil, &net.Dialer{Timeout: time.Second})
 			raw, err := dialer.Dial("tcp", strings.TrimPrefix(vpn.URL, "https://"))
 			if err != nil {
 				if oldPolicy {
