@@ -83,6 +83,9 @@ final class RouteClient {
     private func tick() {
         guard let dir = directory else { return }
         if !stopping { leaseHeartbeat?.ownerResponded() }
+        // Sample liveness first. If the supervisor exits during this read,
+        // its termination callback must get a chance to read the final status.
+        let supervisorExited = serviceProcess?.isRunning == false
         let snapshot = (try? Data(contentsOf: dir.appendingPathComponent("status"))).flatMap { try? JSONDecoder().decode(RouteSnapshot.self, from: $0) }
         if let snapshot {
             companyState = snapshot.company
@@ -104,7 +107,7 @@ final class RouteClient {
             let outcome = state
             cleanup(); onState?(outcome); return
         }
-        if serviceProcess?.isRunning == false {
+        if supervisorExited {
             let supervisorStarted = FileManager.default.fileExists(atPath: dir.appendingPathComponent("status").path)
             let outcome = stopping && !supervisorStarted ? "stopped" : "serviceFailed"
             // Revoke the supervisor lease even if its last snapshot still says ready.

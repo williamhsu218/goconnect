@@ -74,6 +74,7 @@ public struct NetworkPathHealth: Codable, Equatable, Sendable {
 
 public struct RouteSnapshot: Codable, Sendable {
     public var failureCode: String?
+    public var cleanupConfirmed: Bool?
     public var pathHealth: NetworkPathHealth?
     public var company: CompanyRouteState?
     public var state: String

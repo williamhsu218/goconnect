@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -85,6 +86,54 @@ type transparentConnection struct {
 	ops                        transparentRuntime
 }
 
+func (connection *transparentConnection) checkDNSHealth(gate *companyGate, lease managedDNSLease, checkSession func() error) error {
+	fail := func(check string, cause error) error {
+		connection.exitLog.stage = "health_dns"
+		connection.exitLog.capture("dns_unavailable", cause, diagnosticDetails{Reason: check})
+		return errors.New("系统 DNS 保护失效，已停止本次连接并恢复原解析")
+	}
+	if gate != nil && !gate.dnsIntact() {
+		return fail("company_dns_lost", nil)
+	}
+	if lease == nil {
+		return nil
+	}
+	// Retry only a timed-out loopback probe, once, without changing any
+	// resolver. A lost lease or invalid answer must never get a grace period.
+	checkOwnership := func() error {
+		if err := checkSession(); err != nil {
+			return err
+		}
+		if gate != nil && !gate.dnsIntact() {
+			return fail("company_dns_lost", nil)
+		}
+		if !lease.intact() {
+			return fail("dns_lease_lost", nil)
+		}
+		return nil
+	}
+	port := connection.control.request.managedDNS.port
+	err := connection.ops.checkDNS(port)
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		if e := checkOwnership(); e != nil {
+			return e
+		}
+		traceDetails("transparent.dns_retry", 1, diagnosticDetails{Stage: "health_dns", Reason: "dns_listener_timeout"})
+		err = connection.ops.checkDNS(port)
+		if e := checkOwnership(); e != nil {
+			return e
+		}
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return fail("dns_listener_timeout", err)
+		}
+	}
+	if err != nil {
+		return fail("dns_listener_failed", err)
+	}
+	return nil
+}
+
 func (connection *transparentConnection) run(ctx context.Context) (result error) {
 	c, original, outerOriginal := connection.control, connection.original, connection.outer
 	device, statePath, runtime := connection.device, connection.statePath, connection.runtime
@@ -145,15 +194,13 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 			companyGate.mu.Lock()
 			companyGate.blockLocked()
 			companyGate.mu.Unlock()
-		}
-		if companyGate != nil {
 			dnsRestoreErr = errors.Join(dnsRestoreErr, companyGate.releaseDNS())
 		}
 		if dnsLease != nil {
 			dnsRestoreErr = errors.Join(dnsRestoreErr, dnsLease.close())
 		}
 		if companyGate != nil {
-			companyGate.Close()
+			dnsRestoreErr = errors.Join(dnsRestoreErr, companyGate.Close())
 		}
 		// Restore the network before waiting for a potentially blocked core. Retain
 		// a quarantine record if either cleanup or child termination fails.
@@ -184,15 +231,18 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 			result = cleanupErr
 		} else if stopErr != nil {
 			result = stopErr
+		} else if removeErr := ops.removeDirectory(dir); removeErr != nil {
+			result = removeErr
+			d := diagnosticError(removeErr)
+			d.Stage = "remove"
+			d.Reason = "directory_remove_failed"
+			exitLog.cleanupFailures++
+			exitLog.cleanupEvent("transparent.cleanup_directory_failed", 1, d)
 		} else {
-			if removeErr := ops.removeDirectory(dir); removeErr != nil {
-				result = removeErr
-				d := diagnosticError(removeErr)
-				d.Stage = "remove"
-				d.Reason = "directory_remove_failed"
-				exitLog.cleanupFailures++
-				exitLog.cleanupEvent("transparent.cleanup_directory_failed", 1, d)
-			}
+			// The session may have failed even though teardown succeeded. The
+			// closed controller can no longer acknowledge a company block.
+			c.snapshot.Company = nil
+			c.snapshot.CleanupConfirmed = true
 		}
 	})
 	exitLog.stage = "network"
@@ -442,9 +492,8 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 						return errPhysicalNetworkChanged
 					}
 				}
-				if (companyGate != nil && !companyGate.dnsIntact()) || (dnsLease != nil && ops.checkDNS(r.managedDNS.port) != nil) {
-					exitLog.stage = "health_dns"
-					return exitLog.fail("dns_unavailable", errors.New("系统 DNS 保护失效，已停止本次连接并恢复原解析"))
+				if err := connection.checkDNSHealth(companyGate, dnsLease, checkLease); err != nil {
+					return err
 				}
 				if !r.ProbeOnly {
 					if networkErr != nil {

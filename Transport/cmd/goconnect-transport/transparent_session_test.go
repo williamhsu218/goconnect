@@ -113,6 +113,75 @@ func (l *fixtureDNSLease) close() error {
 	return l.closeErr
 }
 
+func TestDNSHealthRetryRequiresContinuousOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		probes int
+		check  string
+	}{
+		{"healthy", 1, ""},
+		{"transient-timeout", 2, ""},
+		{"persistent-timeout", 2, "dns_listener_timeout"},
+		{"bad-answer", 1, "dns_listener_failed"},
+		{"bad-retry", 2, "dns_listener_failed"},
+		{"company-lost", 0, "company_dns_lost"},
+		{"company-lost-on-retry", 2, "company_dns_lost"},
+		{"main-lost-before-retry", 1, "dns_lease_lost"},
+		{"revoked-before-retry", 1, ""},
+		{"revoked-during-retry", 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := &fixtureDNSLease{}
+			company := &fixtureDNSLease{replaced: tc.name == "company-lost"}
+			gate := &companyGate{dnsLeases: []managedDNSLease{company}}
+			log := newSessionExitDiagnostics()
+			c := transparentConnection{control: &controlFiles{}, exitLog: log}
+			c.control.request.managedDNS = &managedDNSPlan{port: 15353}
+			probes := 0
+			c.ops.checkDNS = func(port uint16) error {
+				probes++
+				if probes > 2 || port != 15353 {
+					t.Fatal("unexpected probe", probes, port)
+				}
+				switch {
+				case tc.name == "healthy":
+					return nil
+				case tc.name == "bad-answer" || (tc.name == "bad-retry" && probes == 2):
+					return errors.New("invalid DNS reply")
+				case tc.name == "main-lost-before-retry":
+					main.replaced = true
+				case tc.name == "company-lost-on-retry" && probes == 2:
+					company.replaced = true
+				}
+				if probes == 1 || tc.name == "persistent-timeout" {
+					return fmt.Errorf("read: %w", os.ErrDeadlineExceeded)
+				}
+				return nil
+			}
+			err := c.checkDNSHealth(gate, main, func() error {
+				if tc.name == "revoked-before-retry" || (tc.name == "revoked-during-retry" && probes == 2) {
+					return errSessionEnded
+				}
+				return nil
+			})
+			if probes != tc.probes {
+				t.Fatalf("got %d probes, want %d", probes, tc.probes)
+			}
+			if strings.HasPrefix(tc.name, "revoked-") {
+				if !errors.Is(err, errSessionEnded) || log.first != nil {
+					t.Fatal("session revocation was masked", err, log.first)
+				}
+			} else if tc.check == "" {
+				if err != nil || log.first != nil {
+					t.Fatal("healthy DNS stopped the session", err, log.first)
+				}
+			} else if err == nil || log.first == nil || log.first.Stage != "health_dns" || log.first.Reason != "dns_unavailable" || log.first.Check != tc.check {
+				t.Fatal("missing DNS failure details", err, log.first)
+			}
+		})
+	}
+}
+
 func TestTransparentProductionLifecycleFaults(t *testing.T) {
 	for _, outcome := range []string{
 		"disconnect", "secondary-interface-still-up", "lease-revoked", "cancel-during-route", "lease-revoked-during-route",
@@ -414,6 +483,9 @@ func TestTransparentProductionLifecycleFaults(t *testing.T) {
 			}
 			if snapshotErr != nil || snapshot.State != wantState {
 				t.Fatal("wrong terminal status", snapshot.State, wantState, snapshotErr)
+			}
+			if wantConfirmed := !retained && recovered == nil; snapshot.CleanupConfirmed != wantConfirmed {
+				t.Fatalf("cleanup confirmation = %v, want %v", snapshot.CleanupConfirmed, wantConfirmed)
 			}
 			wantCode := ""
 			if outcome == "network-changed-after-ready" || outcome == "network-lost-after-ready" || outcome == "ipv6-next-hop-changed" {

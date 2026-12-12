@@ -702,6 +702,11 @@ final class AppStore {
         if !NSApp.isActive { NSApp.requestUserAttention(.criticalRequest) }
     }
     private func handleRoute(_ state: String) {
+        // A failed session can still have a fully confirmed teardown. An
+        // unacknowledged supervisor exit must leave company routing fenced.
+        if state == "stopped" || (state == "failed" && routeSnapshot?.state == "failed" && routeSnapshot?.cleanupConfirmed == true) {
+            company?.primaryStopped()
+        }
         if ["failed", "serviceFailed"].contains(state), phase == "stopping" {
             stopFailed = true
             show(state == "failed" ? (routeSnapshot?.message ?? "本机分流清理未完成，请导出诊断后处理。") : "分流监督进程已结束，尚未确认路由清理完成；请导出诊断。", error: true)
@@ -718,7 +723,6 @@ final class AppStore {
             else { show(routeSnapshot?.message ?? "本机分流服务未能启动，请在诊断中重新检测服务和网络环境。", error: true) }
             stopFailed = true; stopAll()
         } else if state == "stopped" {
-            company?.primaryStopped()
             if phase == "stopping" { finishStopping() }
             else {
                 if ["connected", "reconnecting", "protected"].contains(phase) { reportUnexpectedDisconnect(source: 2) }

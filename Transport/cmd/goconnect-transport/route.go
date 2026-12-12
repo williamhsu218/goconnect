@@ -367,6 +367,7 @@ func (c *controlFiles) leaseDiagnostics() (diagnosticDetails, error) {
 func (c *controlFiles) finishSession(result *error) {
 	value := recover()
 	if value != nil {
+		c.snapshot.CleanupConfirmed = false
 		*result = errors.New("分流会话异常结束，请导出诊断。")
 	}
 	if *result != nil {
