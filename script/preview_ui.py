@@ -96,8 +96,11 @@ struct KeychainStore {
     with company.open("a") as file:
         file.write("""
 extension CompanyConnectionStore {
-    func setPreviewPhase(_ state: String) {
+    func setPreviewPhase(_ state: String, profileID: UUID? = nil) {
+        clearAttempt()
         phase = state
+        activeProfileID = state == "idle" ? nil : profileID
+        transportGeneration = activeProfileID == nil ? nil : generation
         message = state == "failed" ? "示例：公司网关未响应。" : nil
         received = state == "idle" ? 0 : 50_541_363
         sent = state == "idle" ? 0 : 6_396_314

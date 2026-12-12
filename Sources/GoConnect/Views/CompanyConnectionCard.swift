@@ -1,6 +1,29 @@
 import SwiftUI
 import GoConnectCore
 
+struct CompanyLinePicker: View {
+    let store: AppStore
+
+    var body: some View {
+        Picker("本次线路", selection: Binding(
+            get: { store.selectedCompanyProfileID },
+            set: { if let id = $0 { store.selectCompanyLine(id) } }
+        )) {
+            ForEach(store.companyLines) { line in
+                let available = store.isReservedCompanyLine(line)
+                Text(available ? line.displayName : line.displayName + "（未预留）")
+                    .tag(Optional(line.id))
+                    .disabled(!available)
+            }
+        }
+        .pickerStyle(.menu)
+        .lineLimit(1)
+        .disabled(!store.canSelectCompanyLine)
+        .accessibilityIdentifier("CompanySessionLine")
+        .help("选择本次使用的 AnyConnect 线路，不更改默认线路。新增网关需在下次主连接时预留。")
+    }
+}
+
 struct CompanyConnectionCard: View {
     @Bindable var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
@@ -10,6 +33,9 @@ struct CompanyConnectionCard: View {
     private var connectionStatus: String {
         if company.phase == "idle" && store.companyConfiguration.enabled {
             return store.phase == "connected" ? "待连接" : "等待主线路就绪"
+        }
+        if let id = company.activeProfileID, let line = store.companyLines.first(where: { $0.id == id }) {
+            return company.statusTitle + " · " + line.displayName
         }
         return company.statusTitle
     }
@@ -38,21 +64,35 @@ struct CompanyConnectionCard: View {
                         Text(connectionStatus)
                             .font(.callout)
                             .foregroundStyle(statusColor)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Button("配置公司连接", systemImage: "gearshape") { editing = true }
-                        .labelStyle(.iconOnly)
-                        .appActionStyle()
-                        .disabled(!store.canEditCompanyConnectionSettings)
-                        .help("配置公司连接")
+                    if !store.hasCompanySession {
+                        Button("配置公司连接", systemImage: "gearshape") { editing = true }
+                            .labelStyle(.iconOnly)
+                            .appActionStyle()
+                            .disabled(!store.canEditCompanyConnectionSettings)
+                            .help("配置公司连接")
+                    }
                     if company.isRunning || company.busy {
                         Button("断开公司连接") { company.disconnect() }
                             .appActionStyle()
-                            .disabled(company.phase == "quarantined" || company.phase == "stopping")
+                            .disabled(company.phase == "quarantined" || company.phase == "stopping" || company.requestingSwitch)
                     } else {
                         Button("连接公司内网") { store.connectCompany() }
                             .appActionStyle()
-                            .disabled(Product.isIsolatedTestApp || store.phase != "connected" || !store.companyConfiguration.enabled || store.companyConfigurationIssue != nil || store.updateOperationBlocked)
+                            .disabled(!store.canConnectCompany)
+                    }
+                }
+                if store.hasCompanySession {
+                    HStack(spacing: 12) {
+                        CompanyLinePicker(store: store)
+                        if company.phase == "connected", company.activeProfileID != store.selectedCompanyProfileID {
+                            Button("切换并连接") { store.connectCompany() }
+                                .appActionStyle()
+                                .disabled(!store.canConnectCompany)
+                                .fixedSize()
+                        }
                     }
                 }
                 if store.companyConfiguration.enabled {
@@ -99,13 +139,20 @@ struct CompanyConnectionCard: View {
             }
         }
         .sheet(isPresented: $editing) { CompanyConnectionSettings(store: store) }
-        .sheet(isPresented: Binding(get: { company.passwordRequested }, set: { if !$0 { company.cancelAuthentication() } })) {
+        .sheet(isPresented: Binding(get: { company.passwordRequested }, set: { if !$0 && company.passwordRequested { company.cancelAuthentication() } })) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("公司线路身份验证").font(.headline)
-                Text("密码仅用于这次公司连接。取消不会断开主线路。").font(.callout).foregroundStyle(.secondary)
+                if let line = store.selectedCompanyLine { Text(line.displayName).lineLimit(2) }
+                Text(company.requestingSwitch ? "确认后将断开当前副线路，再连接所选线路。取消会保留当前连接。" : "密码仅用于这次公司连接。取消不会断开主线路。")
+                    .font(.callout).foregroundStyle(.secondary)
                 SecureField("公司密码", text: Binding(get: { company.password }, set: { company.password = $0 })).onSubmit { company.submitPassword() }
                 if let message = company.message { Text(message).font(.caption).foregroundStyle(.orange) }
-                HStack { Button("取消", role: .cancel) { company.cancelAuthentication() }; Spacer(); Button("连接") { company.submitPassword() }.keyboardShortcut(.defaultAction).disabled(company.password.isEmpty) }
+                HStack {
+                    Button("取消", role: .cancel) { company.cancelAuthentication() }
+                    Spacer()
+                    Button(company.requestingSwitch ? "切换并连接" : "连接") { company.submitPassword() }
+                        .keyboardShortcut(.defaultAction).disabled(company.password.isEmpty)
+                }
             }.padding(24).frame(width: 380)
         }
     }
@@ -130,13 +177,13 @@ struct CompanyConnectionSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("公司副连接").font(.title2.weight(.semibold))
-            Text("请在连接 HY2 或 VLESS 主线路前完成配置。公司副线路断开后，这些公司地址保持阻断。").font(.callout).foregroundStyle(.secondary)
+            Text("在连接 HY2 或 VLESS 主线路前设置默认线路和访问范围。主线路连接后仍可切换副线路。副线路断开时，公司地址保持阻断。").font(.callout).foregroundStyle(.secondary)
             Form {
                 LabeledContent("主线路", value: store.configuration.activeConnection.displayName)
                 Toggle("启用公司副连接", isOn: $draft.enabled)
                 Picker("AnyConnect 公司线路", selection: $draft.companyProfileID) {
                     Text("请选择").tag(nil as UUID?)
-                    ForEach(store.configuration.connections.filter { $0.subscription == nil && $0.id != store.configuration.activeProfileID }) { line in Text(line.displayName).tag(Optional(line.id)) }
+                    ForEach(store.companyLines) { line in Text(line.displayName).tag(Optional(line.id)) }
                 }
                 LabeledContent("公司网段") { TextField("", text: $networks, prompt: Text("10.20.0.0/16，每行一个"), axis: .vertical).labelsHidden().accessibilityLabel("公司网段").textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).lineLimit(3...5).frame(maxWidth: .infinity) }
                 LabeledContent("公司域名") { TextField("", text: $domains, prompt: Text("corp.example.com，可留空"), axis: .vertical).labelsHidden().accessibilityLabel("公司域名").textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).lineLimit(2...3).frame(maxWidth: .infinity) }
@@ -163,17 +210,5 @@ struct CompanyConnectionSettings: View {
         }.padding(24).frame(width: 570, height: 560)
         .onAppear { store.companyDraftOpen = true }
         .onDisappear { store.companyDraftOpen = false }
-    }
-}
-
-extension AppStore {
-    func connectCompany() {
-        guard !Product.isIsolatedTestApp else { return }
-        do {
-            let value = try companyConfiguration.validated(in: configuration)
-            guard value.enabled, let id = value.companyProfileID,
-                  let profile = configuration.connections.first(where: { $0.id == id })?.profile else { return }
-            company.connect(profile: profile, primaryReady: phase == "connected", controllerReserved: routeSnapshot?.company != nil, updateBlocked: updateOperationBlocked)
-        } catch { show(error.localizedDescription, error: true) }
     }
 }

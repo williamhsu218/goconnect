@@ -3,6 +3,7 @@ import GoConnectCore
 
 struct CompanyFeatureSettings: View {
     @Bindable var store: AppStore
+    var showMainWindow: () -> Void = {}
     @State private var configuring = false
     @State private var error: String?
 
@@ -44,7 +45,7 @@ struct CompanyFeatureSettings: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(configuredLineName ?? "尚未选择公司线路")
+                            Text(configuredLineName.map { store.hasCompanySession ? "默认线路 · " + $0 : $0 } ?? "尚未选择公司线路")
                                 .font(.callout.weight(.medium))
                                 .lineLimit(1)
                             if config.enabled {
@@ -56,10 +57,35 @@ struct CompanyFeatureSettings: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    Button("配置…", systemImage: "slider.horizontal.3") { configuring = true }
+                    if !store.hasCompanySession {
+                        Button("配置…", systemImage: "slider.horizontal.3") { configuring = true }
+                            .appActionStyle()
+                            .disabled(!store.canEditCompanyConnectionSettings)
+                            .fixedSize()
+                    }
+                }
+            }
+
+            if store.hasCompanySession {
+                CompanyLinePicker(store: store)
+                HStack {
+                    if let line = store.companyLines.first(where: { $0.id == store.company.activeProfileID }) {
+                        Text(store.company.statusTitle + " · " + line.displayName).lineLimit(1)
+                    } else {
+                        Text(store.company.statusTitle)
+                    }
+                    Spacer()
+                    if !store.company.isRunning || (store.company.phase == "connected" && store.company.activeProfileID != store.selectedCompanyProfileID) {
+                        Button(store.company.isRunning ? "切换并连接…" : "连接公司内网…") {
+                            guard store.canConnectCompany else { return }
+                            store.navigate(to: .connection)
+                            showMainWindow()
+                            store.connectCompany()
+                        }
                         .appActionStyle()
-                        .disabled(!store.canEditCompanyConnectionSettings)
+                        .disabled(!store.canConnectCompany)
                         .fixedSize()
+                    }
                 }
             }
 

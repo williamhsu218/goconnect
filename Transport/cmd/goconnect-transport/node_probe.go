@@ -39,6 +39,13 @@ func physicalNodeAddresses(ctx context.Context, host, iface string) ([]net.IP, e
 	if err != nil {
 		return nil, err
 	}
+	return lookupPhysicalIPs(ctx, host, nic, resolvers, "ip")
+}
+
+// Share the physical-only DNS path with company gateways. The company
+// controller uses its pre-TUN snapshot, never the active system resolver.
+func lookupPhysicalIPs(ctx context.Context, host string, nic *net.Interface, resolvers []nativeResolver, familyName string) ([]net.IP, error) {
+	iface := nic.Name
 	for _, server := range nodeProbeResolvers(resolvers, iface, host) {
 		address := net.JoinHostPort(server.Addr().String(), strconv.Itoa(int(server.Port())))
 		dialer := physicalSocketDialer(nic.Index, server.Addr().Is6())
@@ -50,7 +57,7 @@ func physicalNodeAddresses(ctx context.Context, host, iface string) ([]net.IP, e
 			return dialer.DialContext(ctx, network+family, address)
 		}}
 		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
-		ips, lookupErr := resolver.LookupIP(attempt, "ip", strings.TrimSuffix(host, ".")+".")
+		ips, lookupErr := resolver.LookupIP(attempt, familyName, strings.TrimSuffix(host, ".")+".")
 		cancel()
 		if lookupErr == nil {
 			var valid []net.IP

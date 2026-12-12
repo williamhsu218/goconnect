@@ -28,12 +28,13 @@ import (
 )
 
 type companyReservation struct {
-	Networks    []string `json:"networks"`
-	Domains     []string `json:"domains"`
-	DNSServers  []string `json:"dnsServers"`
-	GatewayHost string   `json:"gatewayHost"`
-	GatewayPort uint16   `json:"gatewayPort"`
-	GatewayIPs  []string `json:"gatewayIPs"`
+	Networks          []string         `json:"networks"`
+	Domains           []string         `json:"domains"`
+	DNSServers        []string         `json:"dnsServers"`
+	GatewayHost       string           `json:"gatewayHost"`
+	GatewayPort       uint16           `json:"gatewayPort"`
+	GatewayIPs        []string         `json:"gatewayIPs"`
+	AlternateGateways []companyGateway `json:"alternateGateways,omitempty"`
 }
 type companyBackendClaim struct {
 	SocketPath     string   `json:"socketPath"`
@@ -72,6 +73,18 @@ func (r *companyReservation) validate() error {
 		if e != nil || !a.Is4() || a.IsLoopback() || a.IsLinkLocalUnicast() || !a.IsGlobalUnicast() {
 			return errors.New("invalid company gateway address")
 		}
+	}
+	if len(r.AlternateGateways) > 62 { // 64 profiles minus the primary and default company line
+		return errors.New("too many alternate company gateways")
+	}
+	tokens := map[string]bool{}
+	for _, gateway := range r.AlternateGateways {
+		ip, _ := netip.ParseAddr(gateway.Host)
+		if (!ip.Is4() && !validDirectDomain(gateway.Host)) || gateway.Port == 0 ||
+			!validCompanyProxyToken(gateway.ProxyToken) || tokens[gateway.ProxyToken] {
+			return errors.New("invalid alternate company gateway")
+		}
+		tokens[gateway.ProxyToken] = true
 	}
 	return nil
 }
@@ -219,7 +232,7 @@ func newCompanyGate(parent context.Context, c *controlFiles, original originalNe
 	if err != nil {
 		return nil, err
 	}
-	g.outer, err = newCompanyOuterProxy(ctx, g.reservation.GatewayHost, g.reservation.GatewayPort, g.reservation.GatewayIPs, original.Interface, g.token)
+	g.outer, err = newCompanyOuterProxy(ctx, g.reservation, original.Interface, g.token, c.request.managedDNS)
 	if err != nil {
 		return nil, err
 	}

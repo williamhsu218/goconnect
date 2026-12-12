@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -236,43 +235,29 @@ type companyOuterProxy struct {
 }
 type companyOuterDial func(context.Context, string, string) (net.Conn, error)
 
-func newCompanyOuterProxy(ctx context.Context, host string, port uint16, ips []string, iface string, token string) (*companyOuterProxy, error) {
-	if iface == "" {
-		return nil, errors.New("company outer interface required")
-	}
+func newCompanyOuterProxy(ctx context.Context, reservation companyReservation, iface, token string, dns *managedDNSPlan) (*companyOuterProxy, error) {
 	nic, err := net.InterfaceByName(iface)
 	if err != nil || nic.Index <= 0 || nic.Flags&net.FlagLoopback != 0 || strings.HasPrefix(iface, "utun") {
 		return nil, errors.New("invalid company outer interface")
 	}
-	d := &net.Dialer{Timeout: 10 * time.Second, Control: func(network, address string, c syscall.RawConn) error {
-		if network != "tcp4" && network != "tcp" {
-			return errors.New("company outer IPv4 TCP only")
-		}
-		var inner error
-		if e := c.Control(func(fd uintptr) { inner = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, nic.Index) }); e != nil {
-			return e
-		}
-		return inner
-	}}
-	return newCompanyOuterProxyWithDial(ctx, host, port, ips, token, func(ctx context.Context, _ string, address string) (net.Conn, error) {
+	// The scoped default route is already owned by this controller. Binding
+	// only these sockets avoids adding a system-wide bypass for unused lines.
+	d := physicalSocketDialer(nic.Index, false)
+	d.Timeout = 10 * time.Second
+	return newCompanyOuterProxyWithDial(ctx, reservation, token, func(ctx context.Context, _ string, address string) (net.Conn, error) {
 		return d.DialContext(ctx, "tcp4", address)
+	}, func(ctx context.Context, host string) ([]net.IP, error) {
+		if dns == nil {
+			return nil, errors.New("missing original company DNS path")
+		}
+		return lookupPhysicalIPs(ctx, host, nic, dns.resolvers, "ip4")
 	})
 }
-func newCompanyOuterProxyWithDial(parent context.Context, host string, port uint16, ips []string, token string, dial companyOuterDial) (*companyOuterProxy, error) {
-	host = strings.ToLower(host)
-	if host == "" || strings.ContainsAny(host, " /\\\r\n\x00:@") || port == 0 || !validCompanyProxyToken(token) || len(ips) == 0 || len(ips) > 4 || dial == nil {
+
+func newCompanyOuterProxyWithDial(parent context.Context, reservation companyReservation, token string, dial companyOuterDial, lookup companyGatewayLookup) (*companyOuterProxy, error) {
+	targets, err := reservation.outerTargets(token, lookup)
+	if err != nil || dial == nil {
 		return nil, errors.New("invalid company outer policy")
-	}
-	approved := make(map[string]bool)
-	for _, raw := range ips {
-		ip, err := netip.ParseAddr(raw)
-		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-			return nil, errors.New("invalid company outer address")
-		}
-		approved[ip.String()] = true
-	}
-	if len(approved) != len(ips) {
-		return nil, errors.New("duplicate company outer address")
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -298,7 +283,7 @@ func newCompanyOuterProxyWithDial(parent context.Context, host string, port uint
 				}
 				go func() {
 					defer func() { <-limit; p.untrack(c); c.Close() }()
-					p.serve(ctx, c, host, port, ips, approved, token, dial)
+					p.serve(ctx, c, targets, dial)
 				}()
 			default:
 				c.Close()
@@ -331,7 +316,7 @@ func (p *companyOuterProxy) Close() error {
 	}
 	return err
 }
-func (p *companyOuterProxy) serve(ctx context.Context, c net.Conn, host string, port uint16, ips []string, approved map[string]bool, token string, dial companyOuterDial) {
+func (p *companyOuterProxy) serve(ctx context.Context, c net.Conn, targets []*companyOuterTarget, dial companyOuterDial) {
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	// A hard cap covers request line plus all headers. Do not use ReadRequest's
 	// unbounded ReadLine accumulation on a loopback endpoint accessible to users.
@@ -366,28 +351,33 @@ func (p *companyOuterProxy) serve(ctx context.Context, c net.Conn, host string, 
 		return
 	}
 	auth := req.Header.Get("Proxy-Authorization")
-	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("goconnect:"+token))
-	if subtle.ConstantTimeCompare([]byte(auth), []byte(expected)) != 1 {
+	var selected *companyOuterTarget
+	for _, candidate := range targets {
+		if subtle.ConstantTimeCompare([]byte(auth), []byte(candidate.authorization)) == 1 {
+			selected = candidate
+		}
+	}
+	if selected == nil {
 		reject(407)
 		return
 	}
 	target, targetPort, e := net.SplitHostPort(req.RequestURI)
-	if e != nil || targetPort != strconv.Itoa(int(port)) || (strings.ToLower(target) != host && !approved[target]) {
+	if e != nil || targetPort != strconv.Itoa(int(selected.port)) || req.Host != req.RequestURI {
 		reject(403)
 		return
 	}
-	// Match the complete authority, not a hostname prefix, user-info or suffix.
-	if req.Host != req.RequestURI {
-		reject(403)
+	dialIPs, err := selected.addresses(ctx, strings.ToLower(target))
+	if err != nil {
+		reject(502)
 		return
 	}
-	dialIPs := ips
-	if approved[target] {
-		dialIPs = []string{target}
+	if len(dialIPs) == 0 {
+		reject(403)
+		return
 	}
 	var upstream net.Conn
 	for _, ip := range dialIPs {
-		upstream, err = dial(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(int(port))))
+		upstream, err = dial(ctx, "tcp", net.JoinHostPort(ip, targetPort))
 		if err == nil {
 			break
 		}

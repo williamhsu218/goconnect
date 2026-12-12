@@ -133,15 +133,26 @@ func TestCompanyOuterProxyAuthorityAndAuthentication(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	token := strings.Repeat("b", 32)
-	var calls atomic.Int32
-	proxy, e := newCompanyOuterProxyWithDial(ctx, "vpn.corp.test", 443, []string{"203.0.113.20"}, token, func(ctx context.Context, network, address string) (net.Conn, error) {
+	alternate := strings.Repeat("c", 32)
+	reservation := companyReservation{
+		GatewayHost: "vpn.corp.test", GatewayPort: 443, GatewayIPs: []string{"203.0.113.20"},
+		AlternateGateways: []companyGateway{{Host: "other.corp.test", Port: 8443, ProxyToken: alternate}},
+	}
+	var calls, lookups atomic.Int32
+	proxy, e := newCompanyOuterProxyWithDial(ctx, reservation, token, func(ctx context.Context, network, address string) (net.Conn, error) {
 		calls.Add(1)
-		if network != "tcp" || address != "203.0.113.20:443" {
+		if network != "tcp" || (address != "203.0.113.20:443" && address != "192.0.2.20:8443") {
 			t.Errorf("unexpected outer dial %s %s", network, address)
 		}
 		a, b := net.Pipe()
 		go func() { defer b.Close(); io.Copy(b, b) }()
 		return a, nil
+	}, func(_ context.Context, host string) ([]net.IP, error) {
+		if host != "other.corp.test" {
+			t.Error("unexpected gateway lookup")
+		}
+		lookups.Add(1)
+		return []net.IP{net.ParseIP("192.0.2.20")}, nil
 	})
 	if e != nil {
 		t.Fatal(e)
@@ -190,14 +201,48 @@ func TestCompanyOuterProxyAuthorityAndAuthentication(t *testing.T) {
 	check("CONNECT", "198.51.100.55:443", auth, 403)
 	check("CONNECT", "vpn.corp.test:443", "Basic invalid", 407)
 	check("GET", "vpn.corp.test:443", auth, 405)
-	if calls.Load() != 2 {
-		t.Fatalf("rejected outer targets dialed: %d", calls.Load())
+	otherAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("goconnect:"+alternate))
+	check("CONNECT", "other.corp.test:8443", auth, 403)
+	check("CONNECT", "vpn.corp.test:443", otherAuth, 403)
+	check("CONNECT", "other.corp.test:443", otherAuth, 403)
+	check("CONNECT", "192.0.2.20:8443", otherAuth, 403)
+	if calls.Load() != 2 || lookups.Load() != 0 {
+		t.Fatal("unused or unapproved alternate gateway reached DNS or dial")
+	}
+	check("CONNECT", "other.corp.test:8443", otherAuth, 200)
+	check("CONNECT", "OTHER.corp.test:8443", otherAuth, 200)
+	check("CONNECT", "192.0.2.20:8443", otherAuth, 200)
+	check("CONNECT", "203.0.113.20:8443", otherAuth, 403)
+	check("CONNECT", "192.0.2.20:443", auth, 403)
+	check("CONNECT", "vpn.corp.test:443", auth, 200)
+	if calls.Load() != 6 || lookups.Load() != 1 {
+		t.Fatalf("unexpected dials %d or gateway lookups %d", calls.Load(), lookups.Load())
+	}
+}
+
+func TestCompanyGatewayRejectsUnsafeAnswersAndRetriesOnlyChosenGateway(t *testing.T) {
+	for _, bad := range []string{"127.0.0.1", "10.201.4.8", "169.254.1.1", "198.18.2.3", systemCaptureAddress, "::1", "0.0.0.0"} {
+		first := true
+		target := companyOuterTarget{host: "other.corp.test", networks: []string{"10.201.0.0/16"},
+			lookup: func(_ context.Context, _ string) ([]net.IP, error) {
+				if first {
+					first = false
+					return []net.IP{net.ParseIP("192.0.2.22"), net.ParseIP(bad)}, nil
+				}
+				return []net.IP{net.ParseIP("192.0.2.22")}, nil
+			}}
+		if ips, err := target.addresses(context.Background(), target.host); err == nil || ips != nil {
+			t.Errorf("accepted unsafe address %s", bad)
+		}
+		if ips, err := target.addresses(context.Background(), target.host); err != nil || len(ips) != 1 || ips[0] != "192.0.2.22" {
+			t.Error("a failed lookup poisoned the next attempt")
+		}
 	}
 }
 func TestCompanyOuterProxyCancelClosesActiveConnection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	token := strings.Repeat("c", 32)
-	p, e := newCompanyOuterProxyWithDial(ctx, "vpn.corp.test", 443, []string{"10.255.0.1"}, token, func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("fixture") })
+	p, e := newCompanyOuterProxyWithDial(ctx, companyReservation{GatewayHost: "vpn.corp.test", GatewayPort: 443, GatewayIPs: []string{"10.255.0.1"}}, token, func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("fixture") }, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -220,16 +265,16 @@ func TestCompanyOuterProxyCancelClosesActiveConnection(t *testing.T) {
 }
 func TestCompanyOuterProxyRejectsUnsafePolicy(t *testing.T) {
 	for _, ips := range [][]string{{}, {"127.0.0.1"}, {"169.254.1.2"}, {"0.0.0.0"}, {"224.0.0.1"}, {"::1"}, {"vpn.corp.test"}, {"10.1.1.1", "10.1.1.1"}} {
-		p, e := newCompanyOuterProxyWithDial(context.Background(), "vpn.corp.test", 443, ips, strings.Repeat("a", 32), func(context.Context, string, string) (net.Conn, error) {
+		p, e := newCompanyOuterProxyWithDial(context.Background(), companyReservation{GatewayHost: "vpn.corp.test", GatewayPort: 443, GatewayIPs: ips}, strings.Repeat("a", 32), func(context.Context, string, string) (net.Conn, error) {
 			t.Fatal("invalid policy dialed")
 			return nil, nil
-		})
+		}, nil)
 		if e == nil {
 			p.Close()
 			t.Fatalf("accepted %v", ips)
 		}
 	}
-	if p, e := newCompanyOuterProxy(context.Background(), "vpn.corp.test", 443, []string{"203.0.113.1"}, "lo0", strings.Repeat("a", 32)); e == nil {
+	if p, e := newCompanyOuterProxy(context.Background(), companyReservation{GatewayHost: "vpn.corp.test", GatewayPort: 443, GatewayIPs: []string{"203.0.113.1"}}, "lo0", strings.Repeat("a", 32), nil); e == nil {
 		p.Close()
 		t.Fatal("loopback physical interface accepted")
 	}

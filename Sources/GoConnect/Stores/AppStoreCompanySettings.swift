@@ -1,9 +1,90 @@
+import Foundation
 import GoConnectCore
 
 extension AppStore {
     /// Keep controls visible throughout authentication, teardown and quarantine.
     var showsCompanyConnection: Bool {
         companyConfiguration.enabled || company.isRunning || company.busy
+    }
+
+    // Online selections belong to this primary session. The saved default and
+    // the company's reserved networks, DNS and domains are never rewritten.
+    var selectedCompanyProfileID: UUID? { sessionCompanyProfileID ?? companyConfiguration.companyProfileID }
+
+    var companyLines: [SavedConnection] {
+        configuration.connections.filter { $0.id != configuration.activeProfileID && $0.subscription == nil }
+    }
+
+    var selectedCompanyLine: SavedConnection? {
+        companyLines.first { $0.id == selectedCompanyProfileID }
+    }
+
+    func protectsCompanyProfile(_ id: UUID) -> Bool {
+        id == company?.activeProfileID || (busy && companyConfiguration.enabled &&
+            (id == companyConfiguration.companyProfileID || id == sessionCompanyProfileID))
+    }
+
+    var hasCompanySession: Bool {
+        companyConfiguration.enabled && companyReservation != nil && routeSnapshot?.company != nil &&
+            ["connected", "reconnecting"].contains(phase)
+    }
+
+    private var companySessionReady: Bool {
+        hasCompanySession && phase == "connected" && !testOnly && !recoveryRequired && !networkRecoveryActive &&
+            !networkService.working && !passwordRequested && !updateOperationBlocked &&
+            configurationReadable && companyConfigurationReadable && profileDraft == nil && !companyDraftOpen &&
+            routeSnapshot?.state == "ready"
+    }
+
+    private var companyRouteReady: Bool {
+        guard companySessionReady, let state = routeSnapshot?.company,
+              let port = state.proxyPort, port != 0, state.proxyToken?.isEmpty == false else { return false }
+        if company.phase == "connected" {
+            return state.state == "active" && UUID(uuidString: state.generation) == company.generation
+        }
+        return ["blocked", "failed"].contains(state.state)
+    }
+
+    var canSelectCompanyLine: Bool {
+        companyRouteReady && !company.busy && (!company.isRunning || company.phase == "connected")
+    }
+
+    func isReservedCompanyLine(_ line: SavedConnection) -> Bool {
+        guard let reservation = companyReservation, let token = routeSnapshot?.company?.proxyToken else { return false }
+        return (try? CompanyGatewayResolver.proxyToken(for: line.profile, in: reservation, defaultToken: token)) != nil
+    }
+
+    func selectCompanyLine(_ id: UUID) {
+        guard canSelectCompanyLine, let line = companyLines.first(where: { $0.id == id }),
+              isReservedCompanyLine(line) else { return }
+        sessionCompanyProfileID = id
+    }
+
+    /// Also rechecked when the password is submitted and after old-route cleanup.
+    func companyLineIsReady(_ profile: VPNProfile) -> Bool {
+        guard companyRouteReady, let line = selectedCompanyLine, line.profile == profile,
+              isReservedCompanyLine(line), let reservation = companyReservation else { return false }
+        var value = companyConfiguration
+        value.companyProfileID = profile.id
+        guard let checked = try? value.validated(in: configuration) else { return false }
+        return checked.networks == reservation.networks && checked.domains == reservation.domains &&
+            checked.dnsServers == reservation.dnsServers
+    }
+
+    var canConnectCompany: Bool {
+        guard !Product.isIsolatedTestApp, canSelectCompanyLine, let line = selectedCompanyLine,
+              line.id != company.activeProfileID else { return false }
+        return companyLineIsReady(line.profile)
+    }
+
+    func connectCompany() {
+        guard canConnectCompany, let line = selectedCompanyLine else { return }
+        if company.phase == "connected" {
+            company.requestSwitch(to: line.profile)
+        } else {
+            company.connect(profile: line.profile, primaryReady: phase == "connected",
+                            controllerReserved: hasCompanySession, updateBlocked: updateOperationBlocked)
+        }
     }
 
     var canSaveCompanyConnectionSettings: Bool {
@@ -21,6 +102,9 @@ extension AppStore {
         }
         if updateOperationBlocked {
             return "正在准备安装更新，完成后可调整。"
+        }
+        if hasCompanySession {
+            return "本次选线不改变默认线路。断开主线路后可修改网段、域名和 DNS。"
         }
         if busy || company.isRunning || company.busy {
             return "请先断开主、副连接，再调整此功能。"

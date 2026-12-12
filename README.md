@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.5/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
+  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.6/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">GoConnect</h1>
 
 <p align="center">
   面向 Apple Silicon Mac 的原生网络代理与 AnyConnect 客户端<br />
-  <strong>当前版本 v2.2.5（Build 90）</strong>
+  <strong>当前版本 v2.2.6（Build 91）</strong>
 </p>
 
 ---
@@ -27,7 +27,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 - **线路健康与切网恢复**：在诊断中查看代理 HTTPS、代理 DoH 和原网络 HTTPS 的结果。可展开查看各目标的连接、TLS、首字节和整轮耗时，也可主动检测 CLI 服务的 HTTPS 响应。确认底层网络变化并完成清理后，等系统默认出口稳定，再按当前线路配置限时重连。
 - **HY2 可靠 DNS**：经过 HY2 代理的公网 UDP DNS 查询由节点内核转为经所选线路发送的 DoH，减少 UDP 回程丢包导致的解析超时。节点内部可靠解析继续保留，其他 UDP 保持原有路径。
 - **按模式区分 DNS**：全局模式的公网域名默认经代理 DoH；按名单代理模式先返回本地映射，再随应用连接的出口解析，名单内走代理、名单外使用原网络 DNS。已有直连例外、本地域名和专用解析域继续保留。1.0.15 修复延迟解析与 CIDR/LAN/主线路网段规则漏匹配，保留名单内外的 DNS 去向；停止返回虚拟 ULA IPv6，避免公网网站误触发浏览器本地网络权限；真实内网 IPv6 保留。临时 DNS 记录随连接撤销，不改写网络偏好。
-- **公司副连接（可选，默认隐藏）**：从“设置 → 高级功能 → 公司副连接”配置并开启；已启用用户保留入口，关闭后保留配置。支持在 HY2 或 VLESS（含 REALITY）主线路上连接独立的 AnyConnect 公司线路，配置明确 IPv4 私网和公司域名，DNS 可在认证后从服务器获取。当前公司业务限 IPv4 / TCP；修复了连接未释放导致容量耗尽、浏览器复用失效连接及退出后残留本地 socket 阻止重连的问题；SMB、完整故障隔离、睡眠恢复及退出清理仍待专门验收。
+- **公司副连接（可选，默认隐藏）**：在“设置 → 高级 → 公司副连接”中选择默认 AnyConnect 线路并配置公司网段、域名和 DNS。HY2 或 VLESS（含 REALITY）主线路连接后，可在连接页或高级设置的“本次线路”中选择其他已保存的公司线路。确认切换时只重连副线路，本次选择不改变默认线路。当前公司业务限 IPv4 / TCP；修复了连接未释放导致容量耗尽、浏览器复用失效连接及退出后残留本地 socket 阻止重连的问题；SMB、完整故障隔离、睡眠恢复及退出清理仍待专门验收。
 - **本机流量观测**：
   - 连接页显示当前上下行速率；按线路记录上传、下载及合计用量。
   - 分时、日、月、年均可用柱状图浏览。将鼠标移到柱子上即可查看该时段的下载、上传和合计，也可展开明细。
@@ -46,7 +46,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ### 获取应用
 
-- **最新发布包**：[GoConnect-2.2.5-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.5/GoConnect-2.2.5-macos-arm64.zip)
+- **最新发布包**：[GoConnect-2.2.6-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.6/GoConnect-2.2.6-macos-arm64.zip)
 - **完整发布页**：[GitHub Releases / Latest](https://github.com/williamhsu218/goconnect/releases/latest)
 
 ### 首次安装与权限
@@ -95,9 +95,9 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ## 源码构建与许可协议
 
-- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.5 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.5) · [构建说明](docs/BUILD.md)
+- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.6 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.6) · [构建说明](docs/BUILD.md)
 - **版本与发布规范**：版本更新机制详见 [docs/UPDATES.md](docs/UPDATES.md)，发布规范详见 [docs/RELEASING.md](docs/RELEASING.md)。
-- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.5/THIRD_PARTY.md)
+- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.6/THIRD_PARTY.md)
 
 ## 问题与反馈
 

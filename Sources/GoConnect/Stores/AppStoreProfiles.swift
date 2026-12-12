@@ -5,7 +5,7 @@ extension AppStore {
     var profileDraftHasChanges: Bool { profileDraft?.hasChanges == true || !draftPassword.isEmpty }
     var canSaveProfileDraft: Bool {
         guard let profileDraft, configurationReadable else { return false }
-        return (!busy || profileDraft.id != configuration.activeProfileID) && profileDraft.id != companyProtectedProfileID
+        return (!busy || profileDraft.id != configuration.activeProfileID) && !protectsCompanyProfile(profileDraft.id)
     }
 
     var canCreateProfile: Bool { configurationReadable && configuration.connections.count < 64 }
@@ -13,7 +13,7 @@ extension AppStore {
     var directRulesReadOnlyReason: String? {
         if !configurationReadable { return "配置无法读取。请在诊断页查看配置文件。" }
         if updateOperationBlocked { return "正在准备安装更新，完成后可修改。" }
-        if configuration.activeProfileID == companyProtectedProfileID { return "公司副线路使用独立配置，请在公司连接设置中管理。" }
+        if protectsCompanyProfile(configuration.activeProfileID) { return "公司副线路使用独立配置，请在公司连接设置中管理。" }
         if busy { return "连接期间可查看，断开后可修改。" }
         return nil
     }
@@ -100,7 +100,7 @@ extension AppStore {
 
     func deleteProfile(_ id: UUID) {
         guard configurationReadable, (!busy || id != configuration.activeProfileID),
-              id != companyProtectedProfileID else { return }
+              !protectsCompanyProfile(id) else { return }
         do {
             var updated = configuration
             try updated.remove(id)

@@ -9,6 +9,7 @@ struct CompanyConnectionActions {
     var prepare: @MainActor (CompanyBackendClaim, UUID) throws -> Void
     var block: @MainActor (UUID) throws -> Void
     var stop: @MainActor () -> Void
+    var canSwitch: @MainActor (VPNProfile) -> Bool = { _ in false }
 }
 
 @MainActor
@@ -33,6 +34,7 @@ final class CompanyConnectionStore {
     private let now: @MainActor () -> TimeInterval
     @ObservationIgnored private var meter = SessionTrafficMeter()
     @ObservationIgnored private var pendingProfile: VPNProfile?
+    @ObservationIgnored private var replacement: (profile: VPNProfile, secret: String)?
     @ObservationIgnored private var companyToken: String?
     /// Identity from the accepted ready event, kept without the token so later ready events can only match it.
     @ObservationIgnored private var ownedBackend: CompanyBackendClaim?
@@ -66,6 +68,7 @@ final class CompanyConnectionStore {
         }
     }
     var busy: Bool { passwordRequested || tearingDown }
+    var requestingSwitch: Bool { passwordRequested && transportGeneration != nil }
     var isRunning: Bool { transportGeneration != nil || ["authenticating", "preparing", "connected", "reconnecting", "stopping", "quarantined"].contains(phase) }
     /// Resolvers the root reports for the active route; empty whenever that route is not in service.
     var activeDNSServers: [String] { phase == "connected" || phase == "reconnecting" ? routeDNSServers : [] }
@@ -77,6 +80,10 @@ final class CompanyConnectionStore {
         guard primaryReady else { message = "主线路尚未就绪，无法连接公司线路。"; return }
         guard controllerReserved else { message = "公司路由控制尚未就绪，无法连接公司线路。"; return }
         guard !updateBlocked else { message = "正在更新，暂时无法连接公司线路。"; return }
+        beginAuthentication(profile, secret: secret)
+    }
+
+    private func beginAuthentication(_ profile: VPNProfile, secret: String?) {
         clearAttempt()
         generation = UUID(); activeProfileID = profile.id
         received = 0; sent = 0; downloadRate = 0; uploadRate = 0
@@ -88,18 +95,41 @@ final class CompanyConnectionStore {
         dispatch(profile, secret: secret)
     }
 
+    /// Keep the old connection alive until the user submits the new password.
+    func requestSwitch(to profile: VPNProfile) {
+        guard phase == "connected", !busy, transportGeneration != nil,
+              profile.id != activeProfileID, actions.canSwitch(profile) else { return }
+        password = ""; pendingProfile = profile; passwordRequested = true
+    }
+
     func submitPassword() {
         guard passwordRequested, let profile = pendingProfile else { return }
         let secret = password
         guard !secret.isEmpty else { message = "请输入公司线路密码。"; return }
-        password = ""; passwordRequested = false; pendingProfile = nil
+        let switching = requestingSwitch
+        clearPasswordRequest()
+        if switching {
+            guard phase == "connected", actions.canSwitch(profile) else {
+                message = "连接状态已变化，未切换公司线路。"
+                return
+            }
+            replacement = (profile, secret)
+            beginTeardown(failure: nil, progress: "正在切换公司线路…")
+            return
+        }
         dispatch(profile, secret: secret)
+    }
+
+    private func clearPasswordRequest() {
+        password = ""; passwordRequested = false; pendingProfile = nil
     }
 
     func cancelAuthentication() {
         password = ""
         if passwordRequested {
-            passwordRequested = false; pendingProfile = nil; closingMessage = nil
+            clearPasswordRequest()
+            guard transportGeneration == nil else { return }
+            closingMessage = nil
             finish()
         } else if phase == "authenticating", transportGeneration != nil {
             beginTeardown(failure: nil)
@@ -115,6 +145,8 @@ final class CompanyConnectionStore {
     /// The root controller outlives this call, so the route must still be blocked and acknowledged before the transport stops.
     func primaryStopping() {
         guard isRunning else { return }
+        replacement = nil
+        if requestingSwitch { clearPasswordRequest() }
         closingMessage = "主线路正在停止，公司连接已结束。"
         if passwordRequested {
             passwordRequested = false
@@ -127,6 +159,7 @@ final class CompanyConnectionStore {
     /// Call only once root-controller teardown is confirmed: its exit removes the need for a blocked acknowledgement.
     func primaryStopped() {
         guard isRunning else { return }
+        replacement = nil
         controllerGone = true; closingMessage = "主线路已停止，公司连接已结束。"
         passwordRequested = false; password = ""; pendingProfile = nil
         guard transportGeneration != nil else { finish(); return }
@@ -257,12 +290,14 @@ final class CompanyConnectionStore {
     }
 
     private func beginTeardown(failure: String?, progress: String = "正在断开公司连接…") {
+        clearPasswordRequest()
         failureMessage = failure
         phase = "stopping"; message = failure ?? progress; ackTicks = 0
         if routeAckPending { requestBlock() } else { requestStop() }
     }
 
     private func transportStopped() {
+        clearPasswordRequest()
         transportGeneration = nil
         if !tearingDown {
             failureMessage = "公司连接意外断开。"
@@ -289,6 +324,8 @@ final class CompanyConnectionStore {
     }
 
     private func quarantine(_ reason: String) {
+        clearPasswordRequest()
+        replacement = nil
         failureMessage = reason
         phase = "quarantined"; message = reason; ackTicks = 0
         if routeAckPending, !blockRequested {
@@ -300,7 +337,16 @@ final class CompanyConnectionStore {
 
     private func finishIfSafe() {
         guard tearingDown, transportGeneration == nil, !routeAckPending else { return }
+        // Only a confirmed block and exit can release the old socket and generation.
+        let next = replacement
         finish()
+        if let next, phase == "idle" {
+            guard actions.canSwitch(next.profile) else {
+                message = "连接状态已变化，请重新连接公司线路。"
+                return
+            }
+            beginAuthentication(next.profile, secret: next.secret)
+        }
     }
 
     private func finish() {
@@ -312,7 +358,7 @@ final class CompanyConnectionStore {
     }
 
     private func clearAttempt() {
-        meter.reset(); pendingProfile = nil; companyToken = nil; password = ""
+        meter.reset(); clearPasswordRequest(); replacement = nil; companyToken = nil
         ownedBackend = nil; transportRecovering = false; routeDNSServers = []
         prepareDispatched = false; blockRequested = false; routeBlocked = false
         stopRequested = false; controllerGone = false

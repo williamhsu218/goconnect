@@ -16,6 +16,7 @@ struct PreferencesView: View {
 
     var store: AppStore? = nil
     var showMenuBar: () -> Void = {}
+    var showMainWindow: () -> Void
     var updater: AppUpdater? = nil
     var initialTab: PreferencesTab = .general
 
@@ -30,11 +31,13 @@ struct PreferencesView: View {
     init(
         store: AppStore? = nil,
         showMenuBar: @escaping () -> Void = {},
+        showMainWindow: @escaping () -> Void = {},
         updater: AppUpdater? = nil,
         initialTab: PreferencesTab = .general
     ) {
         self.store = store
         self.showMenuBar = showMenuBar
+        self.showMainWindow = showMainWindow
         self.updater = updater
         self.initialTab = initialTab
         _selectedTab = State(initialValue: initialTab)
@@ -114,7 +117,7 @@ struct PreferencesView: View {
         case .advanced:
             Form {
                 if let store {
-                    CompanyFeatureSettings(store: store)
+                    CompanyFeatureSettings(store: store, showMainWindow: showMainWindow)
                     storageAndServiceSection(store: store)
                 }
             }

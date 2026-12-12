@@ -212,10 +212,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if store.companyConfiguration.enabled {
             menu.addItem(.separator())
             add("公司副连接 · " + store.company.statusTitle, symbol: "building.2", enabled: false)
+            let currentID = store.company.activeProfileID ?? store.selectedCompanyProfileID
+            if let line = store.companyLines.first(where: { $0.id == currentID }) {
+                add(line.displayName, enabled: false)
+            }
             if store.company.isRunning || store.company.busy {
-                add("断开公司连接", enabled: !["stopping", "quarantined"].contains(store.company.phase)) { [weak self] in self?.store.company.disconnect() }
+                add("断开公司连接", enabled: !store.company.requestingSwitch && !["stopping", "quarantined"].contains(store.company.phase)) { [weak self] in self?.store.company.disconnect() }
             } else {
-                add("连接公司内网…", enabled: store.phase == "connected" && store.companyConfigurationIssue == nil && !store.updateOperationBlocked) { [weak self] in
+                add("连接公司内网…", enabled: store.canConnectCompany) { [weak self] in
                     guard let self else { return }
                     self.openMainWindow(); self.store.navigate(to: .connection); self.store.connectCompany()
                 }

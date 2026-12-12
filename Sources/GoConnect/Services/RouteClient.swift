@@ -21,7 +21,21 @@ final class RouteClient {
     var onSnapshot: ((RouteSnapshot) -> Void)?
     var isRunning: Bool { directory != nil }
 
-    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = []) throws {
+    /// The controller accepts at most 64 KiB. Optional gateways must never
+    /// displace the primary routing rules or the saved company reservation.
+    static func encodeSession(_ session: inout RouteSession) throws -> Data {
+        let encoder = JSONEncoder()
+        var data = try encoder.encode(session)
+        while data.count > 65_536, var gateways = session.company?.alternateGateways, !gateways.isEmpty {
+            gateways.removeLast()
+            session.company?.alternateGateways = gateways.isEmpty ? nil : gateways
+            data = try encoder.encode(session)
+        }
+        return data
+    }
+
+    @discardableResult
+    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = []) throws -> CompanyReservation? {
         let paths = try ApplicationRoutingSupport.routingPaths(for: apps)
         let directPaths: [String]
         if mode == .whitelist {
@@ -42,7 +56,7 @@ final class RouteClient {
             session.remoteNetworks = try RemoteNetwork.validated(remoteNetworks)
             session.remoteExcluded = try RemoteNetwork.validated(remoteExcluded)
             let url = dir.appendingPathComponent("session.json")
-            try JSONEncoder().encode(session).write(to: url, options: .atomic)
+            try Self.encodeSession(&session).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             let lease = dir.appendingPathComponent("lease")
             try Data(token.utf8).write(to: lease, options: .atomic)
@@ -63,6 +77,7 @@ final class RouteClient {
             RunLoop.main.add(timer, forMode: .common)
             RunLoop.main.add(timer, forMode: .modalPanel)
             heartbeat = timer
+            return session.company
         } catch { cleanup(); throw error }
     }
     private func tick() {

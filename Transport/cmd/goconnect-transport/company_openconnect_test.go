@@ -42,11 +42,22 @@ func TestLiveCompanyOpenConnectProxyAuthentication(t *testing.T) {
 	token := strings.Repeat("a", 64)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	outer, err := newCompanyOuterProxyWithDial(ctx, target.Hostname(), uint16(rawPort), []string{"198.51.100.4"}, token, func(ctx context.Context, network, address string) (net.Conn, error) {
-		if address != net.JoinHostPort("198.51.100.4", target.Port()) {
+	alternate := companyGateway{Host: "example.com", Port: uint16(rawPort), ProxyToken: strings.Repeat("b", 64)}
+	reservation := companyReservation{
+		GatewayHost: target.Hostname(), GatewayPort: uint16(rawPort), GatewayIPs: []string{"198.51.100.4"},
+		AlternateGateways: []companyGateway{alternate},
+	}
+	var expectedIP atomic.Value
+	outer, err := newCompanyOuterProxyWithDial(ctx, reservation, token, func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != net.JoinHostPort(expectedIP.Load().(string), target.Port()) {
 			return nil, fmt.Errorf("unapproved outer address")
 		}
 		return (&net.Dialer{}).DialContext(ctx, "tcp", target.Host)
+	}, func(_ context.Context, host string) ([]net.IP, error) {
+		if host != alternate.Host {
+			return nil, fmt.Errorf("unapproved outer host")
+		}
+		return []net.IP{net.ParseIP("198.51.100.5")}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -56,22 +67,30 @@ func TestLiveCompanyOpenConnectProxyAuthentication(t *testing.T) {
 	if err = os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fixture.Certificate().Raw}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.CommandContext(ctx, filepath.Join(runtime, "bin/openconnect"), "--authenticate", "--protocol=anyconnect", "--non-inter", "--passwd-on-stdin", "--no-dtls", "--proxy-auth=basic", "--proxy", companyProxyURL(outer.Port, token), "--user", "fixture-user", "--cafile", ca, "--", fixture.URL)
-	command.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C"}
-	command.Stdin = strings.NewReader("synthetic-secret-never-log\n")
-	// Output contains a synthetic session cookie. Do not include it in test logs.
-	output, runErr := command.CombinedOutput()
-	if runErr != nil {
-		clean := string(output)
-		for _, secret := range []string{token, "synthetic-secret-never-log", "fixture-cookie"} {
-			clean = strings.ReplaceAll(clean, secret, "[redacted]")
+	authenticate := func(server, credential, ip string) {
+		t.Helper()
+		authenticated.Store(false)
+		expectedIP.Store(ip)
+		command := exec.CommandContext(ctx, filepath.Join(runtime, "bin/openconnect"), "--authenticate", "--protocol=anyconnect", "--non-inter", "--passwd-on-stdin", "--no-dtls", "--proxy-auth=basic", "--proxy", companyProxyURL(outer.Port, credential), "--user", "fixture-user", "--cafile", ca, "--", server)
+		command.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C"}
+		command.Stdin = strings.NewReader("synthetic-secret-never-log\n")
+		// Output contains a synthetic session cookie. Do not include it in test logs.
+		output, runErr := command.CombinedOutput()
+		if runErr != nil {
+			clean := string(output)
+			for _, secret := range []string{credential, "synthetic-secret-never-log", "fixture-cookie"} {
+				clean = strings.ReplaceAll(clean, secret, "[redacted]")
+			}
+			if len(clean) > 1000 {
+				clean = clean[len(clean)-1000:]
+			}
+			t.Fatalf("actual OpenConnect proxy authentication failed: %v: %s", runErr, clean)
 		}
-		if len(clean) > 1000 {
-			clean = clean[len(clean)-1000:]
+		if !authenticated.Load() {
+			t.Fatal("actual OpenConnect did not reach authenticated fixture through restricted proxy")
 		}
-		t.Fatalf("actual OpenConnect proxy authentication failed: %v: %s", runErr, clean)
 	}
-	if !authenticated.Load() {
-		t.Fatal("actual OpenConnect did not reach authenticated fixture through restricted proxy")
-	}
+	authenticate(fixture.URL, token, "198.51.100.4")
+	authenticate("https://"+net.JoinHostPort(alternate.Host, target.Port()), alternate.ProxyToken, "198.51.100.5")
+	authenticate(fixture.URL, token, "198.51.100.4")
 }

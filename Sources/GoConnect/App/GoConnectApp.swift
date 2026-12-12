@@ -32,7 +32,8 @@ struct GoConnectApp: App {
             }
         }
         Settings {
-            PreferencesView(store: store, showMenuBar: { delegate.menuBar?.restoreAndShow() }, updater: delegate.updater)
+            PreferencesView(store: store, showMenuBar: { delegate.menuBar?.restoreAndShow() },
+                            showMainWindow: { delegate.showMainWindow() }, updater: delegate.updater)
                 .frame(width: PreferencesView.windowSize.width, height: PreferencesView.windowSize.height)
         }
     }
@@ -99,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showMainWindow() {
+    func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         if let window = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("main") == true }) {
             window.deminiaturize(nil)

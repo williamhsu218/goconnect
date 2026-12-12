@@ -106,6 +106,9 @@ final class PreviewController {
         if name == "dual" || name.hasPrefix("company-") {
             profiles[0].profile.name = "示例公司线路"
             profiles[0].subscription = nil
+            profiles[1].profile.name = "备用公司线路"
+            profiles[1].profile.server = "https://backup.example.invalid:8443"
+            profiles[1].subscription = nil
             company.enabled = true
             company.primaryProfileID = profiles.last!.id
             company.companyProfileID = profiles[0].id
@@ -116,7 +119,23 @@ final class PreviewController {
         store.configuration = configuration
         store.companyConfiguration = company
         let companyPhase = ["dual": "connected", "company-reconnecting": "reconnecting"][name] ?? "idle"
-        store.company.setPreviewPhase(companyPhase)
+        store.company.setPreviewPhase(companyPhase, profileID: company.companyProfileID)
+        store.sessionCompanyProfileID = nil
+        store.companyReservation = nil
+        store.routeSnapshot = nil
+        if company.enabled {
+            var reservation = CompanyReservation(networks: company.networks, domains: company.domains, dnsServers: [],
+                                                 gatewayHost: "vpn.example.com", gatewayPort: 443, gatewayIPs: ["192.0.2.8"])
+            reservation.alternateGateways = CompanyGatewayResolver.alternateGateways(in: configuration, excluding: reservation.gatewayHost, port: 443)
+            store.companyReservation = reservation
+            var snapshot = try! JSONDecoder().decode(RouteSnapshot.self, from: Data("""
+            {"state":"ready","updatedAt":0,"vpn":0,"direct":0,"unknown":0,"vpnObserved":false}
+            """.utf8))
+            var state = CompanyRouteState(generation: store.company.generation.uuidString, state: companyPhase == "idle" ? "blocked" : "active")
+            state.proxyPort = 1234; state.proxyToken = "preview"
+            snapshot.company = state
+            store.routeSnapshot = snapshot
+        }
         store.trafficProfileID = configuration.activeProfileID
         if name != "empty" {
             let calendar = store.trafficHistory.calendar
@@ -230,6 +249,12 @@ final class PreviewController {
             window.setFrameOrigin(NSPoint(x: 60, y: 160))
         }
         if let open = command["password"] as? Bool, open { store.passwordRequested = true }
+        if let index = command["companyLine"] as? Int, store.companyLines.indices.contains(index) {
+            store.selectCompanyLine(store.companyLines[index].id)
+        }
+        if command["companyPassword"] as? Bool == true, let line = store.selectedCompanyLine {
+            store.company.requestSwitch(to: line.profile)
+        }
     }
     private func writeWindowSnapshot(directory: String) {
         if let window = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("preview") == true }) {
@@ -237,6 +262,7 @@ final class PreviewController {
                 "contentWidth": window.contentLayoutRect.width, "contentHeight": window.contentLayoutRect.height,
                 "title": window.title, "scenario": scenario, "controlState": store.connectionControlState.rawValue,
                 "page": store.page.rawValue, "companyPhase": store.company.phase, "routingMode": store.configuration.routingMode.rawValue,
+                "selectedCompanyLine": store.selectedCompanyLine?.displayName ?? "", "canSelectCompanyLine": store.canSelectCompanyLine,
                 "activeProfileID": store.configuration.activeProfileID.uuidString, "profileCount": store.configuration.connections.count,
                 "theme": theme == .dark ? "dark" : theme == .light ? "light" : "system",
                 "contrast": increasedContrast, "reduceTransparency": reduceTransparency, "reduceMotion": reduceMotion]
@@ -256,6 +282,7 @@ extension AppStore {
             guard localReady, configurationReadable, !recoveryRequired else { return }
         } else {
             company.setPreviewPhase("idle")
+            sessionCompanyProfileID = nil
         }
         unsetenv("GOCONNECT_PREVIEW_CONTROL_STATE")
         passwordRequested = false

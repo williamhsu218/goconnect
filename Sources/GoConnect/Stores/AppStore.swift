@@ -22,10 +22,10 @@ final class AppStore {
     var companyConfiguration = CompanyConnectionConfiguration()
     var companyConfigurationReadable = true
     var companyDraftOpen = false
-    var companyProtectedProfileID: UUID? { busy && companyConfiguration.enabled ? companyConfiguration.companyProfileID : company?.activeProfileID }
+    var sessionCompanyProfileID: UUID?
     var company: CompanyConnectionStore!
     private let companyTransport = TransportClient()
-    private var companyReservation: CompanyReservation?
+    var companyReservation: CompanyReservation?
     private var companyTimer: Timer?
     var companyFile: CompanyConnectionFile { CompanyConnectionFile(url: file.url.deletingLastPathComponent().appendingPathComponent("company-connection.json")) }
     var page: Page = .connection
@@ -148,17 +148,20 @@ final class AppStore {
         do { subscriptions = try subscriptionFile.load() }
         catch { subscriptionsReadable = false; show("订阅缓存无法读取，原文件已保留。", error: true) }
         company = CompanyConnectionStore(actions: CompanyConnectionActions(start: { [weak self] profile, secret, token, generation in
-            guard let self, self.phase == "connected", !self.updateOperationBlocked,
+            guard let self, self.companyLineIsReady(profile), let reservation = self.companyReservation,
                   let socket = self.route.companySocketPath, let state = self.route.companyState,
-                  let port = state.proxyPort, let proxyToken = state.proxyToken else {
+                  ["blocked", "failed"].contains(state.state),
+                  let port = state.proxyPort, let defaultToken = state.proxyToken else {
                 throw CompanyConnectionError.invalid("请先建立已预留公司出口的主连接。")
             }
+            let proxyToken = try CompanyGatewayResolver.proxyToken(for: profile, in: reservation, defaultToken: defaultToken)
+            let approvedIPs = proxyToken == defaultToken ? reservation.gatewayIPs : []
             self.companyTransport.onEvent = { [weak self] event in
                 guard let self else { return }
                 // OpenConnect reports the loopback HTTP proxy as VPNGATEWAY.
                 // Actual outer destinations are authorized by the root CONNECT
                 // proxy on every dial, not by this informational ready field.
-                if event.event == "ready", event.gateway.map({ $0 == "127.0.0.1" || self.companyReservation?.gatewayIPs.contains($0) == true }) != true {
+                if event.event == "ready", event.gateway.map({ $0 == "127.0.0.1" || approvedIPs.contains($0) }) != true {
                     self.company.handle(TransportEvent(event: "error", message: "公司网关与预先批准的地址不一致，已停止副连接。"), generation: generation)
                 } else { self.company.handle(event, generation: generation) }
                 self.finishStopping()
@@ -170,7 +173,9 @@ final class AppStore {
         }, block: { [weak self] generation in
             guard let self else { throw CocoaError(.userCancelled) }
             try self.route.blockCompany(generation: generation)
-        }, stop: { [weak self] in self?.companyTransport.stop() }))
+        }, stop: { [weak self] in self?.companyTransport.stop() }, canSwitch: { [weak self] profile in
+            self?.companyLineIsReady(profile) == true
+        }))
         do { companyConfiguration = try companyFile.load() }
         catch { companyConfigurationReadable = false; show("公司连接配置无法读取，原文件已保留。", error: true) }
         if Product.isIsolatedTestApp, !FileManager.default.fileExists(atPath: file.url.path), companyConfigurationReadable {
@@ -519,7 +524,9 @@ final class AppStore {
                     if !test {
                         if companyConfiguration.enabled {
                             guard companyConfigurationReadable else { throw CompanyConnectionError.invalid("请先处理公司连接配置读取错误。") }
-                            companyReservation = try await CompanyGatewayResolver.reservation(companyConfiguration, configuration: configuration, primaryNode: node)
+                            let reservation = try await CompanyGatewayResolver.reservation(companyConfiguration, configuration: configuration, primaryNode: node)
+                            guard connectionGeneration == attempt, phase == "preparingService" else { return }
+                            companyReservation = reservation
                         } else { companyReservation = nil }
                         guard connectionGeneration == attempt, phase == "preparingService" else { return }
                         if restoringNetwork {
@@ -570,6 +577,8 @@ final class AppStore {
     }
     private func stopAll() {
         company?.primaryStopping()
+        sessionCompanyProfileID = nil
+        companyReservation = nil
         trafficHistory.endSession()
         publicIPChecker.stop(); publicIPChecking = false; publicIP = nil; publicIPCheckedAt = nil
         trafficAvailable = false; pathHealth = nil
@@ -613,11 +622,12 @@ final class AppStore {
                 phase = "authorizing"
                 do {
                     guard let gateway = event.gateway else { throw CocoaError(.fileReadCorruptFile) }
-                    try route.start(port: port, token: token, apps: configuration.routingApplications,
-                                    gateway: gateway, runtime: transport.runtimeURL, mode: configuration.routingMode,
-                                    directDomains: configuration.effectiveDirectDomains,
-                                    remoteNetworks: usesCompanyRoutes ? configuration.activeConnection.remoteNetworks : [], company: companyReservation,
-                                    directApps: configuration.excludedApplications)
+                    companyReservation = try route.start(
+                        port: port, token: token, apps: configuration.routingApplications,
+                        gateway: gateway, runtime: transport.runtimeURL, mode: configuration.routingMode,
+                        directDomains: configuration.effectiveDirectDomains,
+                        remoteNetworks: usesCompanyRoutes ? configuration.activeConnection.remoteNetworks : [],
+                        company: companyReservation, directApps: configuration.excludedApplications)
                 }
                 catch { show(error.localizedDescription, error: true); stopFailed = true; stopAll() }
             }

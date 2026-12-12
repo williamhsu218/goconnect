@@ -79,6 +79,20 @@ public enum CompanyConnectionError: LocalizedError {
     case invalid(String)
     public var errorDescription: String? { switch self { case .invalid(let message): message } }
 }
+
+/// Private to one route session. Each credential authorizes exactly one CONNECT authority.
+public struct CompanyGateway: Codable, Equatable, Sendable {
+    public let host: String
+    public let port: UInt16
+    public let proxyToken: String
+
+    public init(host: String, port: UInt16) {
+        self.host = host
+        self.port = port
+        self.proxyToken = UUID().uuidString + UUID().uuidString
+    }
+}
+
 public struct CompanyReservation: Codable, Equatable, Sendable {
     public var networks: [String]
     public var domains: [String]
@@ -86,6 +100,7 @@ public struct CompanyReservation: Codable, Equatable, Sendable {
     public var gatewayHost: String
     public var gatewayPort: UInt16
     public var gatewayIPs: [String]
+    public var alternateGateways: [CompanyGateway]?
     public init(networks: [String], domains: [String], dnsServers: [String], gatewayHost: String, gatewayPort: UInt16, gatewayIPs: [String]) {
         self.networks = networks; self.domains = domains; self.dnsServers = dnsServers
         self.gatewayHost = gatewayHost; self.gatewayPort = gatewayPort; self.gatewayIPs = gatewayIPs
