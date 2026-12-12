@@ -6,16 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/williamhsu218/goconnect/releases</link>
     <description>GoConnect signed updates</description>
     <item>
-      <title>GoConnect 2.2.5</title>
-      <pubDate>Tue, 08 Dec 2026 03:02:44 +0000</pubDate>
-      <sparkle:version>90</sparkle:version>
-      <sparkle:shortVersionString>2.2.5</sparkle:shortVersionString>
+      <title>GoConnect 2.2.6</title>
+      <pubDate>Sat, 12 Dec 2026 00:44:07 +0000</pubDate>
+      <sparkle:version>91</sparkle:version>
+      <sparkle:shortVersionString>2.2.6</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description>修复 GoConnect TUN 的 ICMP 回流风险，改善 IPv4-only 网络下的直连。保存线路草稿后再确认安装重启。</description>
-      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.5/GoConnect-2.2.5-macos-arm64.zip" length="36487901" type="application/octet-stream" sparkle:edSignature="yc1vsIIVGIhE4+i2WhM81BpdtYYJDINOqn3xfe1bY5g4ubhHpINZ7OMKfuU9M4q/06B5zw+DG8RvgAfnd2ZNCg=="></enclosure>
+      <description>主 VPN 在线时，可在连接页或高级设置中选择和切换已保存的 AnyConnect 公司副线路。本次选择保留默认线路。请先保存草稿再确认安装重启，更新后按诊断页提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.6/GoConnect-2.2.6-macos-arm64.zip" length="36521511" type="application/octet-stream" sparkle:edSignature="4ECbBWhMgrskTTDlNtuMW6Mpa6vaNtrRZ7ecduSIpVA8gyMMDwlzvyYIfMd+aRCseFQFGrDiV8COg8ggFfFYCg=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: MpnkqqHyTvUPsrevdqIYj33eNvTroVw3ipz29sPyzj1MjZilIKs+XuOSbR86zbUtc0tB8Mr35bD4gmgdc/coAA==
-length: 1333
+edSignature: 7I0cZfIfbnp3/KbyeK9u6f/atTgIzKLFdeWNVsSJMsQ//S632kLpDuriNX29Mrjyrhk53XcbTZ+V+hYx+YQ6Cw==
+length: 1438
 -->
