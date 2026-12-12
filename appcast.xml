@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>GoConnect updates</title>
+    <link>https://github.com/williamhsu218/goconnect/releases</link>
+    <description>GoConnect signed updates</description>
+    <item>
+      <title>GoConnect 2.2.6</title>
+      <pubDate>Sat, 12 Dec 2026 00:44:07 +0000</pubDate>
+      <sparkle:version>91</sparkle:version>
+      <sparkle:shortVersionString>2.2.6</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description>主 VPN 在线时，可在连接页或高级设置中选择和切换已保存的 AnyConnect 公司副线路。本次选择保留默认线路。请先保存草稿再确认安装重启，更新后按诊断页提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.6/GoConnect-2.2.6-macos-arm64.zip" length="36521511" type="application/octet-stream" sparkle:edSignature="4ECbBWhMgrskTTDlNtuMW6Mpa6vaNtrRZ7ecduSIpVA8gyMMDwlzvyYIfMd+aRCseFQFGrDiV8COg8ggFfFYCg=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: 7I0cZfIfbnp3/KbyeK9u6f/atTgIzKLFdeWNVsSJMsQ//S632kLpDuriNX29Mrjyrhk53XcbTZ+V+hYx+YQ6Cw==
+length: 1438
+-->
