@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import os
 import GoConnectCore
 import UniformTypeIdentifiers
 
@@ -81,6 +82,12 @@ final class AppStore {
     private var socksPort: UInt16 = 0
     private var routeReported = false
     private var stopFailed = false
+    private var awaitingRouteCleanup = false
+    private(set) var cleanupChecking = false
+    private var cleanupDetail = ""
+    @ObservationIgnored private var stopDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var cleanupDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var nextCleanupCheck: ContinuousClock.Instant?
     private var disconnectReason = DisconnectReason.unknown
     private var disconnectRecoverySuggestion: String?
     private var unexpectedDisconnectReported = false
@@ -191,7 +198,11 @@ final class AppStore {
             catch { show(error.localizedDescription, error: true) }
         }
         companyTimer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
-            Task { @MainActor [weak self] in guard let self else { timer.invalidate(); return }; self.company.tickTimeout() }
+            Task { @MainActor [weak self] in
+                guard let self else { timer.invalidate(); return }
+                self.company.tickTimeout()
+                self.finishStopping()
+            }
         }
         RunLoop.main.add(companyTimer!, forMode: .common)
         if refreshRuntime { refreshEnvironment() }
@@ -273,6 +284,7 @@ final class AppStore {
         case "testing": "隧道测试中"
         case "protected": "VPN 中断，已匹配连接暂停"
         case "stopping": "正在断开"
+        case "cleanupPending": VPNControlState.cleanupPending.title
         case "checking": "正在验证本机分流"
         case "failed": "连接未完成"
         default: "尚未连接"
@@ -290,6 +302,7 @@ final class AppStore {
         case "protected": "可手动断开以恢复正常联网，再重新连接。"
         case "connecting": configuration.activeConnection.subscription == nil ? "正在验证服务器并完成 AnyConnect 身份认证。" : "正在准备所选订阅节点。"
         case "stopping": "正在停止隧道并释放网络配置。"
+        case "cleanupPending": recoveryRequired ? "网络进程未能正常退出，请导出诊断并重启 macOS。" : cleanupDetail
         case "checking": "使用测试应用检查实际 TUN、TCP 和 UDP 路径。"
         case "failed": disconnectRecoverySuggestion ?? "请检查线路配置，或在诊断中查看连接记录。"
         default: "选择线路后，开启连接开关。"
@@ -481,7 +494,7 @@ final class AppStore {
         guard allowsOperationDuringUpdate() else { return false }
         if Product.isNetworkTestApp, let reason = networkService.testHostMessage { show(reason, error: true); networkService.refresh(); return false }
         let available = restoringNetwork ? networkRecoveryActive && ["idle", "failed"].contains(phase) && !networkService.working : !busy
-        guard available, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil else { return false }
+        guard available, !awaitingRouteCleanup, !localSessionActive, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil else { return false }
         guard !recoveryRequired else { show("上次网络进程未能退出，已暂停重连。请导出诊断并重启 macOS 后再连接。", error: true); return false }
         guard !nodeLatency.isRunning else { show("请先停止节点测试，再连接 VPN。", error: true); return false }
         do {
@@ -570,12 +583,14 @@ final class AppStore {
         company?.primaryStopping()
         guard busy else { return }
         cancelNetworkRecovery()
+        guard !isStopping else { return }
         if passwordRequested { passwordRequested = false; return }
         diagnostics.record(.disconnectRequested, value: source.rawValue)
         stopFailed = false
         stopAll()
     }
     private func stopAll() {
+        guard !isStopping else { finishStopping(); return }
         company?.primaryStopping()
         sessionCompanyProfileID = nil
         companyReservation = nil
@@ -585,13 +600,142 @@ final class AppStore {
         connectionGeneration = UUID()
         transportRecovering = false
         sessionSubscriptionNode = nil
+        stopDeadline = .now.advanced(by: .seconds(25))
+        cleanupDeadline = nil
+        nextCleanupCheck = nil
         phase = "stopping"; route.stop(); transport.stop()
         finishStopping()
     }
-    private func finishStopping() {
-        if phase == "stopping", !route.isRunning, !transport.isRunning, !company.isRunning, !companyTransport.isRunning {
-            phase = stopFailed ? "failed" : "idle"
-            if !stopFailed && !networkRecoveryActive { show("已断开。") }
+    private var isStopping: Bool { phase == "stopping" || phase == "cleanupPending" }
+    private var localSessionActive: Bool {
+        route.isRunning || transport.isRunning || companyTransport.isRunning || company.hasLiveTransport
+    }
+
+    var needsTerminationWait: Bool {
+        localSessionActive || company.isRunning || networkRecoveryActive || networkService.status.busy ||
+            isStopping || ["connecting", "authorizing", "connected", "testing", "reconnecting", "protected"].contains(phase)
+    }
+
+    /// AppKit's terminateLater loop runs modal timers but may suspend main-actor
+    /// tasks, including process-exit callbacks. Check the actual children and
+    /// perform the bounded service read off-main. This never clears a fence.
+    func waitForTermination(until deadline: ContinuousClock.Instant, completion: @escaping @MainActor (Bool) -> Void) {
+        enum Probe { case pending(ContinuousClock.Instant), checking, clean }
+        let probe = OSAllocatedUnfairLock(initialState: Probe.pending(.now))
+        let read = networkService.terminationProbe()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard let self, remaining > .zero else {
+                    timer.invalidate()
+                    completion(false)
+                    return
+                }
+                guard !self.route.isRunning, !self.transport.childIsRunning, !self.companyTransport.childIsRunning,
+                      !self.networkService.working, !self.cleanupChecking else { return }
+                switch probe.withLock({ $0 }) {
+                case .checking: return
+                case .clean:
+                    timer.invalidate()
+                    completion(true)
+                case .pending(let next):
+                    // The helper verifies the runtime binaries on every read.
+                    // Poll local processes often, but pace service subprocesses.
+                    guard ContinuousClock.now >= next else { return }
+                    probe.withLock { $0 = .checking }
+                    Task.detached {
+                        let clean = await read(min(.seconds(1), remaining))
+                        probe.withLock { $0 = clean ? .clean : .pending(.now.advanced(by: .milliseconds(800))) }
+                    }
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+    }
+
+    // Called on process events and the existing one-second lifecycle timer.
+    // A deadline changes the presentation only. It never releases a live owner.
+    func finishStopping(now: ContinuousClock.Instant = .now) {
+        guard isStopping else { return }
+        if localSessionActive {
+            if recoveryRequired || company.phase == "quarantined" || (stopDeadline.map { now >= $0 } ?? false) {
+                cancelNetworkRecovery()
+                phase = "cleanupPending"
+                cleanupDetail = "网络进程尚未退出，退出后会自动复查。若持续等待，请导出诊断。"
+            }
+            return
+        }
+        if awaitingRouteCleanup || company.phase == "quarantined" {
+            cancelNetworkRecovery()
+            awaitingRouteCleanup = true
+            phase = "cleanupPending"
+            if cleanupDeadline == nil {
+                networkService.requireIdleConfirmation()
+                cleanupDetail = "路由清理尚未确认，正在自动复查。"
+                cleanupDeadline = now.advanced(by: .seconds(30))
+                nextCleanupCheck = now
+            }
+            guard !cleanupChecking, !recoveryRequired, let nextCleanupCheck, now >= nextCleanupCheck,
+                  let cleanupDeadline else { return }
+            guard now < cleanupDeadline else {
+                self.nextCleanupCheck = nil
+                cleanupDetail = "未能确认路由清理完成。请重新检测，若仍失败请导出诊断。"
+                return
+            }
+            checkCleanup(manual: false, timeout: min(.seconds(3), now.duration(to: cleanupDeadline)))
+            return
+        }
+        guard !company.isRunning else { return }
+        phase = stopFailed || recoveryRequired ? "failed" : "idle"
+        if phase == "idle" && !networkRecoveryActive { show("已断开。") }
+    }
+
+    var canRetryCleanup: Bool {
+        phase == "cleanupPending" && awaitingRouteCleanup && !localSessionActive && !cleanupChecking &&
+            !networkService.working && !updateOperationBlocked && !recoveryRequired
+    }
+
+    func retryCleanup() {
+        guard canRetryCleanup else { return }
+        checkCleanup(manual: true, timeout: .seconds(5))
+    }
+
+    private func checkCleanup(manual: Bool, timeout: Duration) {
+        let attempt = connectionGeneration
+        cleanupChecking = true
+        nextCleanupCheck = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.cleanupChecking = false }
+            @MainActor func stillPending() -> Bool {
+                self.connectionGeneration == attempt && self.phase == "cleanupPending" &&
+                    self.awaitingRouteCleanup && !self.localSessionActive && !self.recoveryRequired
+            }
+            guard stillPending() else { return }
+            var status = await self.networkService.refreshStatus(timeout: timeout)
+            guard stillPending() else { return }
+            if manual && status?.canRecover == true && !self.updateOperationBlocked {
+                self.cleanupDetail = "正在核对并清理残留的分流会话。"
+                guard await self.networkService.recoverAbandonedSessions() else {
+                    self.cleanupDetail = "未能确认残留会话已清理，请导出诊断后处理。"
+                    return
+                }
+                guard stillPending() else { return }
+                status = await self.networkService.refreshStatus(timeout: timeout)
+            }
+            guard stillPending() else { return }
+            if status?.confirmsCleanup == true {
+                self.company.primaryStopped(afterRecovery: true)
+                self.awaitingRouteCleanup = false
+                self.phase = "idle"
+                self.show("已确认路由清理完成，可以重新连接。")
+            } else if status?.canRecover == true {
+                self.cleanupDetail = "检测到残留的分流会话。点击「重新检测恢复」可尝试安全清理。"
+            } else {
+                self.cleanupDetail = status?.busy == true ? "网络服务仍在清理，暂时无法重连。" : "无法确认路由清理状态，请重新检测或导出诊断。"
+                self.nextCleanupCheck = .now.advanced(by: .seconds(2))
+            }
         }
     }
     func handle(_ event: TransportEvent) {
@@ -632,7 +776,7 @@ final class AppStore {
                 catch { show(error.localizedDescription, error: true); stopFailed = true; stopAll() }
             }
             refreshPublicIP()
-        case "quarantined": quarantineNetwork()
+        case "quarantined": quarantineNetwork(); finishStopping()
         case "stats":
             guard connectedAt != nil, ["authorizing", "connected", "reconnecting", "testing"].contains(phase),
                   let received = event.received, let sent = event.sent else { return }
@@ -647,13 +791,13 @@ final class AppStore {
             trafficAvailable = false
             trafficMeter.reset(); downloadRate = 0; uploadRate = 0
         case "error":
-            if connectedAt != nil && !["idle", "failed", "stopping"].contains(phase) {
+            if connectedAt != nil && !isStopping && !["idle", "failed"].contains(phase) {
                 reportUnexpectedDisconnect(source: 1)
             } else { show(event.message ?? "VPN 连接失败。", error: true) }
-            if phase == "stopping" { return }
+            if isStopping { return }
             stopFailed = true; stopAll()
         case "stopped":
-            if phase == "stopping" { finishStopping() }
+            if isStopping { finishStopping() }
             else if connectedAt != nil && !["idle", "failed"].contains(phase) {
                 reportUnexpectedDisconnect(source: 1); stopFailed = true; stopAll()
             }
@@ -704,10 +848,15 @@ final class AppStore {
     private func handleRoute(_ state: String) {
         // A failed session can still have a fully confirmed teardown. An
         // unacknowledged supervisor exit must leave company routing fenced.
-        if state == "stopped" || (state == "failed" && routeSnapshot?.state == "failed" && routeSnapshot?.cleanupConfirmed == true) {
+        let confirmed = state == "stopped" || (state == "failed" && routeSnapshot?.state == "failed" && routeSnapshot?.cleanupConfirmed == true)
+        if confirmed {
             company?.primaryStopped()
+        } else if ["failed", "serviceFailed"].contains(state) {
+            awaitingRouteCleanup = true
+            company?.controllerUnavailable()
+            cancelNetworkRecovery()
         }
-        if ["failed", "serviceFailed"].contains(state), phase == "stopping" {
+        if ["failed", "serviceFailed"].contains(state), isStopping {
             stopFailed = true
             show(state == "failed" ? (routeSnapshot?.message ?? "本机分流清理未完成，请导出诊断后处理。") : "分流监督进程已结束，尚未确认路由清理完成；请导出诊断。", error: true)
             finishStopping()
@@ -717,13 +866,13 @@ final class AppStore {
             routeReported = true
             phase = transportRecovering ? "reconnecting" : "connected"
             if !networkRecoveryActive { show(configuration.routingMode.title + "已启用，应用无需配置代理。") }
-        } else if ["failed", "serviceFailed"].contains(state) && phase != "stopping" {
-            if state == "failed", beginNetworkRecovery() { return }
+        } else if ["failed", "serviceFailed"].contains(state) {
+            if confirmed, beginNetworkRecovery() { return }
             if ["connected", "reconnecting", "protected"].contains(phase) { reportUnexpectedDisconnect(source: 2) }
             else { show(routeSnapshot?.message ?? "本机分流服务未能启动，请在诊断中重新检测服务和网络环境。", error: true) }
             stopFailed = true; stopAll()
         } else if state == "stopped" {
-            if phase == "stopping" { finishStopping() }
+            if isStopping { finishStopping() }
             else {
                 if ["connected", "reconnecting", "protected"].contains(phase) { reportUnexpectedDisconnect(source: 2) }
                 else { show("分流进程已结束，请重新连接。", error: true) }

@@ -2,10 +2,12 @@ import Foundation
 
 public enum VPNControlState: String, CaseIterable, Sendable {
     case off, waitingForPassword, preparingService, maintainingService, connecting, authorizing, connected, needsRestart
-    case reconnecting, interrupted, disconnecting, diagnostic, endingDiagnostic, failed
+    case reconnecting, interrupted, disconnecting, cleanupPending, diagnostic, endingDiagnostic, failed
 
     public init(phase: String, passwordRequested: Bool, testOnly: Bool, routingCheck: Bool, hasUnmanagedApps: Bool) {
-        if phase == "stopping" {
+        if phase == "cleanupPending" {
+            self = .cleanupPending
+        } else if phase == "stopping" {
             self = testOnly || routingCheck ? .endingDiagnostic : .disconnecting
         } else if (passwordRequested && testOnly) || phase == "testing" || phase == "checking" || routingCheck {
             self = .diagnostic
@@ -31,9 +33,9 @@ public enum VPNControlState: String, CaseIterable, Sendable {
     public var isOn: Bool {
         [.waitingForPassword, .preparingService, .connecting, .authorizing, .connected, .reconnecting, .needsRestart, .interrupted].contains(self)
     }
-    public var canToggle: Bool { ![.preparingService, .maintainingService, .disconnecting, .diagnostic, .endingDiagnostic].contains(self) }
+    public var canToggle: Bool { ![.preparingService, .maintainingService, .disconnecting, .cleanupPending, .diagnostic, .endingDiagnostic].contains(self) }
     public var isWorking: Bool { [.preparingService, .maintainingService, .connecting, .reconnecting, .authorizing, .disconnecting, .diagnostic, .endingDiagnostic].contains(self) }
-    public var needsAttention: Bool { [.interrupted, .needsRestart, .failed].contains(self) }
+    public var needsAttention: Bool { [.interrupted, .needsRestart, .cleanupPending, .failed].contains(self) }
     public var title: String {
         switch self {
         case .off: "未连接"
@@ -47,6 +49,7 @@ public enum VPNControlState: String, CaseIterable, Sendable {
         case .needsRestart: "部分应用需要重启"
         case .interrupted: "连接已中断"
         case .disconnecting: "正在断开"
+        case .cleanupPending: "已暂停重连"
         case .diagnostic: "诊断进行中"
         case .endingDiagnostic: "正在结束诊断"
         case .failed: "连接未完成"

@@ -8,7 +8,7 @@ final class MenuBarPolicyTests: XCTestCase {
                              editingProfile: draft, testingNodes: testing)
     }
     func testInProgressAndDiagnosticStatesCannotStartAnotherSession() {
-        for state in [VPNControlState.preparingService, .maintainingService, .disconnecting, .diagnostic, .endingDiagnostic] {
+        for state in [VPNControlState.preparingService, .maintainingService, .disconnecting, .cleanupPending, .diagnostic, .endingDiagnostic] {
             let p = policy(state, busy: true)
             XCTAssertFalse(p.actionEnabled, state.rawValue)
             XCTAssertFalse(p.quickConnectEnabled, state.rawValue)

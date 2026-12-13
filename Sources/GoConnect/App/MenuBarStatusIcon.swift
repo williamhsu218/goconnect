@@ -11,7 +11,7 @@ enum MenuBarStatusIcon {
             switch state {
             case .off: self = .none
             case .connected: self = .connected
-            case .needsRestart, .interrupted, .failed: self = .attention
+            case .needsRestart, .interrupted, .cleanupPending, .failed: self = .attention
             case .waitingForPassword, .preparingService, .maintainingService,
                  .connecting, .reconnecting, .authorizing, .disconnecting, .diagnostic, .endingDiagnostic:
                 self = .progress

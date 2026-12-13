@@ -68,6 +68,7 @@ final class CompanyConnectionStore {
         }
     }
     var busy: Bool { passwordRequested || tearingDown }
+    var hasLiveTransport: Bool { transportGeneration != nil }
     var requestingSwitch: Bool { passwordRequested && transportGeneration != nil }
     var isRunning: Bool { transportGeneration != nil || ["authenticating", "preparing", "connected", "reconnecting", "stopping", "quarantined"].contains(phase) }
     /// Resolvers the root reports for the active route; empty whenever that route is not in service.
@@ -156,9 +157,18 @@ final class CompanyConnectionStore {
         }
     }
 
+    /// The controller no longer accepts block requests. Stop the owned
+    /// transport, but retain the fence until root independently confirms idle.
+    func controllerUnavailable() {
+        guard routeAckPending else { return }
+        blockRequested = true
+        quarantine("公司路由清理尚未确认，已暂停重连。")
+    }
+
     /// Call only once root-controller teardown is confirmed: its exit removes the need for a blocked acknowledgement.
-    func primaryStopped() {
+    func primaryStopped(afterRecovery: Bool = false) {
         guard isRunning else { return }
+        if afterRecovery && !hasLiveTransport { failureMessage = nil }
         replacement = nil
         controllerGone = true; closingMessage = "主线路已停止，公司连接已结束。"
         passwordRequested = false; password = ""; pendingProfile = nil
@@ -173,6 +183,10 @@ final class CompanyConnectionStore {
     func handle(_ event: TransportEvent, generation eventGeneration: UUID) {
         guard eventGeneration == transportGeneration else { return }
         if event.event == "stopped" { transportStopped(); return }
+        if event.event == "quarantined" {
+            quarantine("公司传输未正常退出，已隔离公司连接。")
+            return
+        }
         guard eventGeneration == generation else { return }
         switch event.event {
         case "ready": ready(event)
@@ -192,8 +206,6 @@ final class CompanyConnectionStore {
             guard !tearingDown, transportRecovering else { return }
             transportRecovering = false
             if phase == "reconnecting" { phase = "connected"; message = nil }
-        case "quarantined":
-            quarantine("公司传输未正常退出，已隔离公司连接。")
         case "error":
             guard !tearingDown else { return }
             beginTeardown(failure: event.message ?? "公司连接失败。")

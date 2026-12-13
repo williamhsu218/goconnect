@@ -593,6 +593,22 @@ final class CompanyConnectionStoreTests: XCTestCase {
         XCTAssertEqual(recorder.log, [])
     }
 
+    func testOwnerTimeoutSurvivesPrimaryGenerationInvalidation() {
+        let (store, recorder) = fixture()
+        let owner = connected(store)
+        store.primaryStopped()
+        store.handle(TransportEvent(event: "quarantined"), generation: UUID())
+        XCTAssertEqual(store.phase, "stopping")
+        store.handle(TransportEvent(event: "quarantined"), generation: owner)
+        XCTAssertEqual(store.phase, "quarantined")
+        XCTAssertTrue(store.hasLiveTransport)
+        XCTAssertEqual(recorder.log, ["start", "prepare", "stop"])
+        store.handle(TransportEvent(event: "stopped"), generation: owner)
+        XCTAssertFalse(store.isRunning)
+        store.handle(TransportEvent(event: "quarantined"), generation: owner)
+        XCTAssertFalse(store.isRunning)
+    }
+
     func testPrimaryStopCascadesImmediatelyAndOwnerStoppedFinishesCleanup() {
         let (store, recorder) = fixture()
         let generation = connected(store)

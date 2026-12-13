@@ -72,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return await self.store.prepareForUpdateInstallation()
     }, notify: { [weak self] text in self?.store.show(text, error: true) })
     private var updateObservation: AnyCancellable?
+    private var waitingForTermination = false
     private(set) var menuBar: MenuBarController?
     private var openMainWindow: (() -> Void)?
     private var pendingMainWindow = false
@@ -128,7 +129,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        updater.canTerminateForUpdate() ? .terminateNow : .terminateCancel
+        guard !waitingForTermination else { return .terminateLater }
+        guard updater.canTerminateForUpdate() else { return .terminateCancel }
+        guard !Self.isUpdateQA, store.needsTerminationWait else { return .terminateNow }
+        waitingForTermination = true
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        store.disconnect(source: .appTermination)
+        store.waitForTermination(until: deadline) { [self] _ in
+            waitingForTermination = false
+            sender.reply(toApplicationShouldTerminate: updater.canTerminateForUpdate())
+        }
+        return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
         if !Self.isUpdateQA {

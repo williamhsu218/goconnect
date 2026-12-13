@@ -31,6 +31,7 @@ public enum FaultEvent: String, Sendable {
     case idle = "phase.idle", connecting = "phase.connecting", connected = "phase.connected", failed = "phase.failed"
     case reconnecting = "phase.reconnecting"
     case stopping = "phase.stopping", protected = "phase.protected", authorizing = "phase.authorizing", testing = "phase.testing"
+    case cleanupPending = "phase.cleanupPending"
     case preparingService = "phase.preparingService", preparingCheckService = "phase.preparingCheckService"
     case checking = "phase.checking", serviceMaintenance = "phase.serviceMaintenance"
 }

@@ -90,7 +90,7 @@ final class NetworkRecoveryTests: XCTestCase {
         let route = RouteClient()
         let store = AppStore(dataDirectory: base, diagnostics: FaultDiagnostics(directory: base), refreshRuntime: false, routeClient: route)
         store.configuration.profile.rememberPassword = true
-        let failed = #"{ "updatedAt":0, "vpn":0, "direct":0, "unknown":0, "vpnObserved":false, "state":"failed", "failureCode":"physical_network_changed" }"#
+        let failed = #"{ "updatedAt":0, "vpn":0, "direct":0, "unknown":0, "vpnObserved":false, "state":"failed", "failureCode":"physical_network_changed", "cleanupConfirmed":true }"#
         let snapshot = try JSONDecoder().decode(RouteSnapshot.self, from: Data(failed.utf8))
 
         store.phase = "connected"

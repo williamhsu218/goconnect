@@ -8,11 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestServiceProtocolRejectsExtraAuthorityAndAmbiguousInput(t *testing.T) {
-	accepted := []string{`{"action":"status"}`, `{"action":"route","session":"/private/tmp/example/session.json"}`}
+	accepted := []string{`{"action":"status"}`, `{"action":"recover"}`, `{"action":"route","session":"/private/tmp/example/session.json"}`}
 	for _, value := range accepted {
 		if _, err := decodeServiceRequest([]byte(value)); err != nil {
 			t.Fatal(err)
@@ -22,6 +23,9 @@ func TestServiceProtocolRejectsExtraAuthorityAndAmbiguousInput(t *testing.T) {
 		`{"action":"shell","command":"id"}`,
 		`{"action":"route","session":"/tmp/a/session.json","uid":0}`,
 		`{"action":"status","session":"/tmp/a/session.json"}`,
+		`{"action":"recover","session":"/tmp/a/session.json"}`,
+		`{"action":"recover","path":"/tmp/a"}`,
+		`{"action":"recover","force":true}`,
 		`{"action":"route","session":"../session.json"}`,
 		`{"action":"route","session":"/tmp/a/../session.json"}`,
 		`{"action":"route","session":"/tmp/a/config.json"}`,
@@ -31,6 +35,74 @@ func TestServiceProtocolRejectsExtraAuthorityAndAmbiguousInput(t *testing.T) {
 	for _, value := range rejected {
 		if _, err := decodeServiceRequest([]byte(value)); err == nil {
 			t.Fatalf("accepted unsafe request: %s", value)
+		}
+	}
+}
+
+func TestServiceLateWorkerKeepsExclusiveOwnership(t *testing.T) {
+	for _, delay := range []time.Duration{13 * time.Second, 26 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			var activity serviceActivity
+			if !activity.begin() {
+				t.Fatal("no first admission")
+			}
+			finished := make(chan error, 1)
+			go func() { time.Sleep(delay); finished <- nil }()
+			err, quarantined := activity.awaitStoppedWorker(finished)
+			if err != nil || quarantined != (delay > 25*time.Second) {
+				t.Fatalf("delay %s: %v, quarantine %t", delay, err, quarantined)
+			}
+			if quarantined {
+				status := activity.status()
+				if !status.Busy || status.CleanIdle || status.RecoveryAvailable || activity.begin() {
+					t.Fatal("worker admitted concurrent repair or restart")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+			} else {
+				activity.end()
+			}
+			if !activity.begin() {
+				t.Fatal("late exit never released activity")
+			}
+			activity.end()
+		})
+	}
+}
+
+func TestServiceCleanupRequiresExclusiveInspectionAndFreshProof(t *testing.T) {
+	lock := func() (*os.File, error) { return os.Open(os.DevNull) }
+	dirs := []string{"company-fixture", "transparent-fixture"}
+	read := func() ([]string, error) { return dirs, nil }
+	fail := func() error { return os.ErrPermission }
+	for _, tc := range []struct {
+		name   string
+		lock   func() (*os.File, error)
+		list   func() ([]string, error)
+		repair func() error
+	}{
+		{"locked", func() (*os.File, error) { return nil, os.ErrPermission }, read, fail},
+		{"unreadable", lock, func() ([]string, error) { return nil, os.ErrPermission }, fail},
+		{"failed repair", lock, read, fail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := inspectServiceSessions(tc.lock, tc.list, tc.repair)
+			if reply.CleanIdle || reply.RecoveryAvailable {
+				t.Fatalf("unsafe proof: %+v", reply)
+			}
+		})
+	}
+	if r := inspectServiceSessions(lock, read, nil); r.CleanIdle || !r.RecoveryAvailable || r.Busy {
+		t.Fatalf("status missed retained sessions: %+v", r)
+	}
+	runs := 0
+	repair := func() error { runs++; dirs = dirs[1:]; return nil }
+	if r := inspectServiceSessions(lock, read, repair); r.CleanIdle || runs != 1 {
+		t.Fatalf("accepted partial repair: %+v", r)
+	}
+	for i := 0; i < 2; i++ {
+		if r := inspectServiceSessions(lock, read, repair); !r.CleanIdle || r.Busy || r.RecoveryAvailable || runs != 2 {
+			t.Fatalf("empty inspection should be idempotent: %+v", r)
 		}
 	}
 }

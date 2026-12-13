@@ -45,6 +45,23 @@ func waitForServiceReads(_ count: Int, script: ServiceStatusScript,
 
 @MainActor
 final class NetworkServiceClientTests: XCTestCase {
+    func testCleanupProofRequiresFreshExplicitFields() throws {
+        for payload in [
+            #"{"state":"ready","busy":false}"#,
+            #"{"state":"notInstalled","busy":false,"cleanIdle":true}"#,
+            #"{"state":"ready","busy":true,"cleanIdle":true}"#,
+            #"{"state":"ready","busy":false,"cleanIdle":true,"recoveryAvailable":true}"#,
+            #"{"state":"ready","busy":false,"cleanIdle":false}"#
+        ] {
+            let status = try JSONDecoder().decode(NetworkServiceStatus.self, from: Data(payload.utf8))
+            XCTAssertFalse(status.confirmsCleanup)
+            XCTAssertFalse(status.canRecover)
+        }
+        let residual = NetworkServiceStatus(state: "ready", cleanIdle: false, recoveryAvailable: true)
+        XCTAssertFalse(residual.confirmsIdleForUpdate)
+        XCTAssertTrue(residual.canRecover)
+        XCTAssertTrue(NetworkServiceStatus(state: "ready", cleanIdle: true).confirmsCleanup)
+    }
     func testOnlyReadyOrMissingInstallationCanConfirmIdle() {
         for state in ["ready", "notInstalled"] {
             XCTAssertTrue(NetworkServiceStatus(state: state).confirmsIdleForUpdate)

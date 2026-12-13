@@ -63,8 +63,12 @@ func main() {
 		}
 	case "service-diagnostics":
 		err = serviceDiagnostics()
-	case "service-status":
-		emit(serviceStatus())
+	case "service-status", "service-recover":
+		if len(os.Args) != 2 {
+			err = errors.New("unexpected service argument")
+		} else {
+			emit(serviceStatus(os.Args[1] == "service-recover"))
+		}
 	case "recovery-path":
 		if len(os.Args) != 2 {
 			err = errors.New("unexpected recovery path argument")

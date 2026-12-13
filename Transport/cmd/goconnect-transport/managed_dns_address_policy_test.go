@@ -75,7 +75,7 @@ type addressPolicyDNS struct {
 	port    int
 }
 
-func newAddressPolicyDNS(t *testing.T, address string) *addressPolicyDNS {
+func reserveAddressPolicyPort(t *testing.T) (net.Listener, net.PacketConn) {
 	t.Helper()
 	var tcp net.Listener
 	var listener net.PacketConn
@@ -99,6 +99,12 @@ func newAddressPolicyDNS(t *testing.T, address string) *addressPolicyDNS {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return tcp, listener
+}
+
+func newAddressPolicyDNS(t *testing.T, address string) *addressPolicyDNS {
+	t.Helper()
+	tcp, listener := reserveAddressPolicyPort(t)
 	t.Cleanup(func() { tcp.Close() })
 	t.Cleanup(func() { listener.Close() })
 	f := &addressPolicyDNS{address: netip.MustParseAddr(address), port: listener.LocalAddr().(*net.UDPAddr).Port}
@@ -209,10 +215,24 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 	}
 	f.native.dual.Store(option.dual)
 	f.proxied.dual.Store(option.dual)
-	f.dns, _ = freePort()
-	f.listed, _ = freePort()
-	f.unlisted, _ = freePort()
-	api, _ := freePort()
+	// DNS, SOCKS and mixed listeners use both protocols. Reserve them through
+	// backend setup so the fixture's own ephemeral sockets cannot reuse them.
+	var reserved []io.Closer
+	releasePorts := func() {
+		for _, socket := range reserved {
+			socket.Close()
+		}
+		reserved = nil
+	}
+	defer releasePorts()
+	reserve := func() uint16 {
+		t.Helper()
+		tcp, udp := reserveAddressPolicyPort(t)
+		reserved = append(reserved, tcp, udp)
+		return uint16(tcp.Addr().(*net.TCPAddr).Port)
+	}
+	f.dns, f.listed, f.unlisted = reserve(), reserve(), reserve()
+	api := reserve()
 	r.RoutingMode = mode
 	r.Token = "address-policy-fixture"
 	if !option.nativeProcesses {
@@ -294,6 +314,7 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 	if option.configure != nil {
 		option.configure(cfg)
 	}
+	releasePorts()
 	startManagedDNSCore(t, cfg, f.dns)
 	return f
 }
@@ -709,7 +730,8 @@ func TestLiveManagedDNSAddressPolicyUDPCompanyDestinationFailClosed(t *testing.T
 			r := routeRequest{Company: &gate.reservation}
 			f := newAddressPolicyCore(t, mode, r, nil, "203.0.113.42", "203.0.113.42", addressPolicyOptions{configure: gate.configure})
 			address := f.query(t, "udp.public.example")
-			if body, err := f.requestUDP(t, f.listed, address, "10.201.0.9"); err == nil {
+			body, err := f.requestUDP(t, f.listed, address, "10.201.0.9")
+			if err == nil {
 				t.Fatal("company UDP reused prior public exit", body)
 			}
 			publicSeen := false
@@ -723,7 +745,7 @@ func TestLiveManagedDNSAddressPolicyUDPCompanyDestinationFailClosed(t *testing.T
 				}
 			}
 			if !publicSeen {
-				t.Fatal("initial public UDP control did not reach its exit")
+				t.Fatal("initial public UDP control did not reach its exit", err)
 			}
 		})
 	}

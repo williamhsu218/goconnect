@@ -15,6 +15,8 @@ final class TransportClient {
     }
     var onEvent: ((TransportEvent) -> Void)?
     var isRunning: Bool { process != nil }
+    // Only for the modal quit loop. Normal teardown must wait for finished(run:).
+    var childIsRunning: Bool { process?.isRunning == true }
     var runtimeURL: URL { runtimeOverride ?? Bundle.main.resourceURL!.appendingPathComponent("Runtime") }
     var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: runtimeURL.appendingPathComponent("bin/GoConnectTransport").path) && FileManager.default.isExecutableFile(atPath: runtimeURL.appendingPathComponent("bin/openconnect").path) }
 

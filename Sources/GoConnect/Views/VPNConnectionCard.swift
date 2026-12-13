@@ -43,7 +43,7 @@ struct VPNConnectionCard: View {
         if degraded { return "exclamationmark.circle.fill" }
         return switch state {
         case .off: nil
-        case .connected, .needsRestart, .interrupted, .failed: state.symbol
+        case .connected, .needsRestart, .interrupted, .cleanupPending, .failed: state.symbol
         case .reconnecting: "arrow.clockwise.circle.fill"
         case .disconnecting, .endingDiagnostic: "stop.circle.fill"
         case .diagnostic: "stethoscope.circle.fill"
@@ -155,6 +155,14 @@ struct VPNConnectionCard: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                     if hasSession { sessionMetrics }
+                    if state == .cleanupPending && !store.recoveryRequired {
+                        Button(store.cleanupChecking ? "正在检测…" : "重新检测恢复", systemImage: "arrow.clockwise") {
+                            store.retryCleanup()
+                        }
+                        .appActionStyle()
+                        .disabled(!store.canRetryCleanup)
+                        .help("重新检查网络服务。如有残留，仅尝试清理确认已结束的会话。")
+                    }
                     if state == .diagnostic {
                         Button("停止诊断", systemImage: "stop.circle") { store.disconnect(source: .diagnosticStop) }
                             .appActionStyle()

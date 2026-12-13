@@ -7,11 +7,15 @@ struct NetworkServiceStatus: Decodable, Sendable {
     var state: String
     var version: String?
     var busy = false
+    var cleanIdle: Bool?
+    var recoveryAvailable: Bool?
     var message: String?
     var ready: Bool { state == "ready" }
+    var confirmsCleanup: Bool { ready && !busy && cleanIdle == true && recoveryAvailable != true }
+    var canRecover: Bool { ready && !busy && cleanIdle == false && recoveryAvailable == true }
     // Other states (notably needsUpdate) may return before querying the service.
     // Only the fixed helper's positive idle reply or absent installation is proof.
-    var confirmsIdleForUpdate: Bool { !busy && (ready || state == "notInstalled") }
+    var confirmsIdleForUpdate: Bool { !busy && ((ready && cleanIdle != false && recoveryAvailable != true) || state == "notInstalled") }
     var title: String {
         switch state {
         case "ready": "已授权，可直接连接"
@@ -31,15 +35,20 @@ final class NetworkServiceClient {
     private var generation = 0
     private var idleConfirmationRequired = false
     @ObservationIgnored private let statusReader: StatusReader
+    @ObservationIgnored private let recoveryReader: StatusReader
     typealias StatusReader = @Sendable (URL) async throws -> NetworkServiceStatus
 
     // An internal dependency for isolated tests, never selected by preferences,
     // environment variables or a user-supplied executable/URL.
-    init(statusReader: StatusReader? = nil) {
+    init(statusReader: StatusReader? = nil, recoveryReader: StatusReader? = nil) {
         self.statusReader = statusReader ?? { try await Self.readStatus($0) }
+        self.recoveryReader = recoveryReader ?? { url in
+            let data = try await Self.readTransportReply(url, command: "service-recover", failure: "无法清理残留的分流会话。")
+            return try JSONDecoder().decode(NetworkServiceStatus.self, from: data)
+        }
     }
 
-    var blocksUpdateInstallation: Bool { status.busy || idleConfirmationRequired }
+    var blocksUpdateInstallation: Bool { status.busy || idleConfirmationRequired || (status.ready && !status.confirmsIdleForUpdate) }
 
     func requireIdleConfirmation() {
         generation += 1 // A refresh started before teardown is not evidence after it.
@@ -112,6 +121,23 @@ final class NetworkServiceClient {
         return result
     }
 
+    /// Only an explicit retry may request a repair. Never grant clearance from
+    /// the action's reply; the caller must obtain a fresh status afterwards.
+    func recoverAbandonedSessions() async -> Bool {
+        guard !working, !Task.isCancelled, status.canRecover, !Product.isIsolatedTestApp else { return false }
+        working = true
+        requireIdleConfirmation()
+        defer { working = false }
+        do {
+            try await assertTestHostAvailable()
+            let read = recoveryReader, executable = executable
+            let reply = try await Self.boundedRead(timeout: .seconds(26), timeoutMessage: "清理网络会话超时。") {
+                try await read(executable)
+            }
+            return reply.confirmsCleanup
+        } catch { return false }
+    }
+
     func ensureReady(forceInstall: Bool = false) async throws {
         guard !Product.isIsolatedTestApp else { throw ServiceError("隔离测试包不使用正式网络服务。") }
         guard !working else { throw ServiceError("本机服务正在处理操作，请稍候。") }
@@ -149,6 +175,19 @@ final class NetworkServiceClient {
         guard result.code == 0 else {
             if result.error.contains("-128") { throw ServiceError("已取消管理员授权，本机服务未启用。") }
             throw ServiceError(result.error.isEmpty ? "本机服务操作失败，请重新检测后重试。" : String(result.error.prefix(700)))
+        }
+    }
+
+    /// Snapshot the sealed reader before entering AppKit's modal quit loop.
+    /// Its result is solely a hint to finish quitting and cannot authorize an update.
+    func terminationProbe() -> @Sendable (Duration) async -> Bool {
+        guard !Product.isIsolatedTestApp, testHostAvailable else { return { _ in false } }
+        let read = statusReader, executable = executable
+        return { timeout in
+            let reply = try? await Self.boundedRead(timeout: timeout, timeoutMessage: "读取本机服务状态超时。") {
+                try await read(executable)
+            }
+            return reply?.confirmsCleanup == true
         }
     }
 

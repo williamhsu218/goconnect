@@ -324,14 +324,15 @@ func recoverTransparentDirectory(directory string, uid uint32, processes []proce
 	return nil
 }
 
-// The caller must hold the exclusive capture lock, including during install.
-func recoverAbandonedSessions() error {
+// Count even malformed entries. Only recovery may decide a journal is safe
+// to replay, and only an empty directory listing proves cleanup.
+func sessionDirectories() ([]string, error) {
 	if err := secureRootPath(serviceRunDirectory, true); err != nil {
-		return err
+		return nil, err
 	}
 	entries, err := os.ReadDir(serviceRunDirectory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var directories []string
 	for _, entry := range entries {
@@ -339,8 +340,14 @@ func recoverAbandonedSessions() error {
 			directories = append(directories, filepath.Join(serviceRunDirectory, entry.Name()))
 		}
 	}
-	if len(directories) == 0 {
-		return nil
+	return directories, nil
+}
+
+// The caller must hold the exclusive capture lock, including during install.
+func recoverAbandonedSessions() error {
+	directories, err := sessionDirectories()
+	if err != nil || len(directories) == 0 {
+		return err
 	}
 	if len(directories) > 8 {
 		return errors.New("残留会话数量异常，已暂停恢复；请导出诊断。")
