@@ -6,16 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/williamhsu218/goconnect/releases</link>
     <description>GoConnect signed updates</description>
     <item>
-      <title>GoConnect 2.2.8</title>
-      <pubDate>Sun, 13 Dec 2026 12:22:25 +0000</pubDate>
-      <sparkle:version>93</sparkle:version>
-      <sparkle:shortVersionString>2.2.8</sparkle:shortVersionString>
+      <title>GoConnect 2.2.9</title>
+      <pubDate>Mon, 14 Dec 2026 01:58:52 +0000</pubDate>
+      <sparkle:version>94</sparkle:version>
+      <sparkle:shortVersionString>2.2.9</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description>修复主副 VPN 异常断开后一直显示「正在断开」的问题。应用会自动复查清理状态，也可点击「重新检测恢复」。请先保存线路草稿，准备好断开 VPN 后再确认安装重启。更新后请按「诊断」页提示升级网络服务。</description>
-      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.8/GoConnect-2.2.8-macos-arm64.zip" length="36550476" type="application/octet-stream" sparkle:edSignature="I51yobiC7+SGiqjINSC0unqhbi4XR0gOwTRh3vNuo/MB6vtuvYIJJ3joeSH3jxrHc/9r0FlgaslIxoXiSzUvBQ=="></enclosure>
+      <description>公司网段和域名只需配置一次。主 VPN 在线时可切换公司内网直连和公司副 VPN，并可确认本次本地直连例外。请先保存线路草稿，准备好断开 VPN 后再确认安装重启。更新后请按「诊断」提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.9/GoConnect-2.2.9-macos-arm64.zip" length="36646118" type="application/octet-stream" sparkle:edSignature="mf5X3VL/0/M0QX/SzkdlGa7rWd08xQQ+BOs53VlEseniMgMBChNX4n3sqyjZVECoCoLF6CCr/5vpl6DiHtQfBw=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: rhqVRJEZhB6L+qVH6L1A4hDy3ALzh2QEXN1U2eec1FuPXFbWiHNQRxcVwNaIAuKlC96Yfu1I3fY7Ks2rq//aBg==
-length: 1485
+edSignature: aRQ4PD3LIPyDzoB3ZGYYjDZHydks6CEGKzygnix028VOdxb3EVmHcpx/HjWVWIq6EF2GEkI6JfQynmAtHK9MAA==
+length: 1477
 -->
