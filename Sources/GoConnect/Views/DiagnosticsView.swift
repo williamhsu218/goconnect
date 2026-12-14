@@ -38,7 +38,11 @@ struct DiagnosticsView: View {
                     }
                 }
 
-                if store.companyConfiguration.enabled {
+                if store.companyAccessMode == .direct {
+                    GroupBox("公司网络") {
+                        Text("公司内网直连 · 使用原网络 DNS").frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }
+                } else if store.companyAccessMode == .vpn {
                     GroupBox("公司副连接") {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("连接：" + store.company.statusTitle + " · 路由：" + companyRouteTitle)

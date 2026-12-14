@@ -27,6 +27,13 @@ final class AppStore {
     var company: CompanyConnectionStore!
     private let companyTransport = TransportClient()
     var companyReservation: CompanyReservation?
+    var companyAccessChange: CompanyAccessChange?
+    var companyAccessIssue: String?
+    var companyLocalApproval: [CompanyLocalApproval] = []
+    let discoverCompanyLocalRoutes: ([String]) -> [CompanyLocalApproval]
+    func sendCompanyAccess(_ request: CompanyAccessChange) throws {
+        try route.selectCompanyAccess(request.target, approvals: request.approvals, request: request.id)
+    }
     private var companyTimer: Timer?
     var companyFile: CompanyConnectionFile { CompanyConnectionFile(url: file.url.deletingLastPathComponent().appendingPathComponent("company-connection.json")) }
     var page: Page = .connection
@@ -120,7 +127,9 @@ final class AppStore {
 
     init(dataDirectory: URL? = nil, diagnostics: FaultDiagnostics = .shared, refreshRuntime: Bool = true,
          transportClient: TransportClient? = nil, routeClient: RouteClient? = nil, publicIPChecker: PublicIPChecker? = nil,
-         yunyooUsageStore: YunyooUsageStore? = nil, networkServiceClient: NetworkServiceClient? = nil) {
+         yunyooUsageStore: YunyooUsageStore? = nil, networkServiceClient: NetworkServiceClient? = nil,
+         discoverCompanyLocalRoutes: @escaping ([String]) -> [CompanyLocalApproval] = CompanyLocalRoutes.candidates) {
+        self.discoverCompanyLocalRoutes = discoverCompanyLocalRoutes
         self.networkService = networkServiceClient ?? NetworkServiceClient()
         self.publicIPChecker = publicIPChecker ?? PublicIPChecker()
         self.transport = transportClient ?? TransportClient(); self.route = routeClient ?? RouteClient()
@@ -145,7 +154,14 @@ final class AppStore {
             if snapshot.state == "ready", ["authorizing", "connected", "reconnecting"].contains(self.phase), self.pathHealth != snapshot.pathHealth {
                 self.pathHealth = snapshot.pathHealth
             }
-            if let state = snapshot.company { self.company?.routeState(state) }
+            if let state = snapshot.company {
+                if snapshot.state == "ready", let mode = state.accessMode,
+                   self.companyReservation?.accessMode != mode {
+                    self.companyReservation?.accessMode = mode
+                }
+                self.company?.routeState(state)
+            }
+            self.advanceCompanyAccess()
         }
         self.publicIPChecker.onResult = { [weak self] ip in
             guard let self, self.connectedAt != nil, ["connected", "authorizing", "testing"].contains(self.phase) else { return }
@@ -201,6 +217,7 @@ final class AppStore {
             Task { @MainActor [weak self] in
                 guard let self else { timer.invalidate(); return }
                 self.company.tickTimeout()
+                self.advanceCompanyAccess()
                 self.finishStopping()
             }
         }
@@ -489,7 +506,7 @@ final class AppStore {
         _ = startConnection(test: test, restoringNetwork: false, node: selectedSubscriptionNode)
     }
     @discardableResult
-    private func startConnection(test: Bool, restoringNetwork: Bool, node: SubscriptionNode?) -> Bool {
+    private func startConnection(test: Bool, restoringNetwork: Bool, node: SubscriptionNode?, protectCompany: Bool = false) -> Bool {
         guard !Product.isIsolatedTestApp else { show("此隔离测试包仅验收界面与配置，不接管系统网络。", error: true); return false }
         guard allowsOperationDuringUpdate() else { return false }
         if Product.isNetworkTestApp, let reason = networkService.testHostMessage { show(reason, error: true); networkService.refresh(); return false }
@@ -535,13 +552,27 @@ final class AppStore {
                 do {
                     try await networkService.assertTestHostAvailable()
                     if !test {
-                        if companyConfiguration.enabled {
-                            guard companyConfigurationReadable else { throw CompanyConnectionError.invalid("请先处理公司连接配置读取错误。") }
-                            let reservation = try await CompanyGatewayResolver.reservation(companyConfiguration, configuration: configuration, primaryNode: node)
-                            guard connectionGeneration == attempt, phase == "preparingService" else { return }
-                            companyReservation = reservation
-                        } else { companyReservation = nil }
                         guard connectionGeneration == attempt, phase == "preparingService" else { return }
+                        self.companyReservation = nil
+                        var access = startingCompany
+                        if protectCompany { access.accessMode = .vpn }
+                        if access.accessMode != .off || self.hasCompanyScope {
+                            guard companyConfigurationReadable else { throw CompanyConnectionError.invalid("请先处理公司连接配置读取错误。") }
+                            let mode = access.accessMode
+                            let approvals = mode == .vpn ? self.companyLocalCandidates : []
+                            guard approvals.isEmpty || (!restoringNetwork && approvals == self.companyLocalApproval && approvals.count < startingCompany.networks.count) else {
+                                throw CompanyConnectionError.invalid("公司网段与本地网络重叠。请在公司网络卡片确认本次直连例外，或选择公司内网直连。")
+                            }
+                            do {
+                                var reservation = try CompanyGatewayResolver.reservation(access, configuration: configuration, primaryNode: node)
+                                reservation.localApprovals = approvals.isEmpty ? nil : approvals
+                                companyReservation = reservation
+                                companyLocalApproval = []
+                            } catch {
+                                if mode != .off { throw error }
+                                // A dormant, obsolete scope must never block a normal primary.
+                            }
+                        }
                         if restoringNetwork {
                             guard await networkService.refreshStatus().map({ $0.ready && !$0.busy }) == true else {
                                 guard connectionGeneration == attempt else { return }
@@ -593,6 +624,9 @@ final class AppStore {
         guard !isStopping else { finishStopping(); return }
         company?.primaryStopping()
         sessionCompanyProfileID = nil
+        companyAccessChange = nil
+        companyAccessIssue = nil
+        companyLocalApproval = []
         companyReservation = nil
         trafficHistory.endSession()
         publicIPChecker.stop(); publicIPChecking = false; publicIP = nil; publicIPCheckedAt = nil
@@ -889,6 +923,9 @@ final class AppStore {
         let originalNode = sessionSubscriptionNode
         guard original.activeConnection.subscription == nil || originalNode != nil else { return false }
         let originalCompany = companyConfiguration
+        // A change of physical network must not relax a temporary VPN policy
+        // to a saved direct default or reuse consent from the previous LAN.
+        let protectCompany = companyReservation?.accessMode == .vpn
         networkRecoveryActive = true
         diagnostics.record(.networkRecoveryStarted)
         stopFailed = false
@@ -912,7 +949,7 @@ final class AppStore {
                 guard self.configuration == original,
                       self.companyConfiguration == originalCompany,
                       !self.updateOperationBlocked, !self.recoveryRequired,
-                      self.startConnection(test: false, restoringNetwork: true, node: originalNode) else { return .stop }
+                      self.startConnection(test: false, restoringNetwork: true, node: originalNode, protectCompany: protectCompany) else { return .stop }
                 self.diagnostics.record(.networkRecoveryAttempt)
                 while !Task.isCancelled, clock.now < deadline {
                     if self.phase == "connected" { return .connected }

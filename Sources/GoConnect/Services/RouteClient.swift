@@ -31,6 +31,13 @@ final class RouteClient {
             session.company?.alternateGateways = gateways.isEmpty ? nil : gateways
             data = try encoder.encode(session)
         }
+        if data.count > 65_536, session.company?.accessMode == .off {
+            session.company = nil
+            data = try encoder.encode(session)
+        }
+        guard data.count <= 65_536 else {
+            throw CompanyConnectionError.invalid("分流配置过大，请精简规则后重试。")
+        }
         return data
     }
 
@@ -129,11 +136,20 @@ final class RouteClient {
         pendingCompanyBlock = generation.uuidString
         try sendCompany(action: "block", generation: generation.uuidString)
     }
-    private func sendCompany(action: String, generation: String, backend: CompanyBackendClaim? = nil) throws {
-        struct Command: Encodable { let expectedRevision: UInt64; let generation, action: String; let backend: CompanyBackendClaim? }
+    func selectCompanyAccess(_ mode: CompanyAccessMode, approvals: [CompanyLocalApproval], request: UUID) throws {
+        guard let state = companyState, state.accessMode != nil,
+              pendingCompanyBlock == nil, pendingCompanyCommit == nil,
+              ["blocked", "failed", "off", "direct"].contains(state.state) else {
+            throw CompanyConnectionError.invalid("请等待当前副线路完全断开。")
+        }
+        try sendCompany(action: "access", generation: request.uuidString, mode: mode, approvals: approvals)
+    }
+    private func sendCompany(action: String, generation: String, backend: CompanyBackendClaim? = nil,
+                             mode: CompanyAccessMode? = nil, approvals: [CompanyLocalApproval] = []) throws {
+        struct Command: Encodable { let expectedRevision: UInt64; let generation, action: String; let backend: CompanyBackendClaim?; let accessMode: CompanyAccessMode?; let localApprovals: [CompanyLocalApproval]? }
         guard let directory, let state = companyState, !stopping else { throw CompanyConnectionError.invalid("公司控制会话已结束。") }
         let url = directory.appendingPathComponent("company-command.json")
-        try JSONEncoder().encode(Command(expectedRevision: state.revision, generation: generation, action: action, backend: backend)).write(to: url, options: .atomic)
+        try JSONEncoder().encode(Command(expectedRevision: state.revision, generation: generation, action: action, backend: backend, accessMode: mode, localApprovals: approvals.isEmpty ? nil : approvals)).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
     func stop() {

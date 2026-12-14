@@ -9,6 +9,7 @@ import (
 	"golang.org/x/net/proxy"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -136,6 +137,16 @@ func TestLiveCompanyGateStableCore(t *testing.T) {
 	if companyFixture.business.Load() != beforeBusiness+1 {
 		t.Fatal("company literal leaked into primary")
 	}
+	if err = gate.command(ctx, companyCommand{ExpectedRevision: gate.snapshot().Revision, Generation: gate.snapshot().Generation, Action: "block"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{modeGlobal, modeWhitelist} {
+		t.Run("CompanyAccess/"+mode, func(t *testing.T) {
+			worker := companyCore{&http.Client{Timeout: 2 * time.Second}, controller, token, configPath, &gate.reservation}
+			request.RoutingMode = mode
+			exerciseCompanyAccess(t, worker, gate, claim, request, front, primary, socks)
+		})
+	}
 }
 
 // The bundled core must return an actual company address for a reserved name
@@ -208,5 +219,158 @@ func TestLiveCompanyDNSRealRecordsInWhitelist(t *testing.T) {
 	reply, err := queryManagedDNS(port, "blocked."+scope, "udp")
 	if err != nil || len(reply.Answers) != 0 || reply.RCode == dnsmessage.RCodeSuccess || backend.dns.Load() != before {
 		t.Fatalf("a disconnected company suffix became resolvable: %v %v", reply.RCode, err)
+	}
+}
+
+// Both exits terminate in independent loopback echoes. This exercises the
+// shipped controller, connection IDs, DNS cache and rules without a system TUN.
+func exerciseCompanyAccess(t *testing.T, core companyCore, gate *companyGate, claim companyBackendClaim, r routeRequest, front proxy.Dialer, primary net.Conn, socks uint16) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	direct := &companyPrimaryFixture{}
+	go func() { _ = (&bridge.SOCKSServer{Token: r.Token, Dialer: direct}).Serve(ctx, l) }()
+	native := newAddressPolicyDNS(t, "10.201.0.8")
+	r.managedDNS.resolvers[0].port = native.port
+	r.TransparentRouting = true
+	if r.RoutingMode == modeWhitelist {
+		r.AppPaths = []string{"/Applications/Fixture.app"}
+	}
+	const name = "git.corp.example.invalid"
+	r.DirectDomains = []domainRule{{Domain: name}}
+	c := transparentConnection{original: originalNetwork{Interface: "lo0"}, device: "utun999", port: core.port}
+	switchTo := func(mode string) {
+		t.Helper()
+		p := gate.reservation
+		p.AccessMode = mode
+		p.GatewayHost = "vpn.example.invalid"
+		p.GatewayPort = 443
+		r.Company = &p
+		plan, err := c.companyPlanFor(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := c.companyConfig(plan, gate)
+		// Use the listener to represent a listed app, as in the managed DNS
+		// tests. Process attribution requires a separately installed TUN.
+		rules := cfg["rules"].([]string)
+		for i, rule := range rules {
+			if strings.HasPrefix(rule, "PROCESS-PATH-REGEX,") {
+				parts := strings.Split(rule, ",")
+				rules[i] = fmt.Sprintf("IN-PORT,%d,%s", socks, parts[len(parts)-1])
+			}
+		}
+		cfg["tun"].(map[string]any)["enable"] = false
+		cfg["socks-port"] = socks
+		cfg["log-level"] = "warning"
+		cfg["proxies"].([]map[string]any)[1] = map[string]any{"name": "OriginalNetwork", "type": "socks5", "server": "127.0.0.1", "port": l.Addr().(*net.TCPAddr).Port, "username": "goconnect", "password": r.Token, "udp": true}
+		cfg["dns"].(map[string]any)["nameserver"] = native.upstream()
+		if err = core.reload(ctx, cfg); err != nil {
+			t.Fatalf("reload %s: %v", mode, err)
+		}
+		if err = core.retire(ctx); err != nil {
+			t.Fatalf("retire %s: %v", mode, err)
+		}
+		gate.mu.Lock()
+		gate.publishAccess(plan)
+		gate.mu.Unlock()
+		echoCompany(t, primary)
+	}
+	lookup := func(last byte) {
+		t.Helper()
+		reply, err := queryManagedDNS(r.managedDNS.port, name, "tcp")
+		if last == 0 {
+			if err == nil && len(reply.Answers) != 0 {
+				t.Fatalf("blocked DNS answered %v", reply.Answers)
+			}
+			return
+		}
+		if err != nil || len(reply.Answers) != 1 {
+			t.Fatalf("expected .%d DNS reply: %v %v", last, reply.Answers, err)
+		}
+		a, ok := reply.Answers[0].Body.(*dnsmessage.AResource)
+		if !ok || a.A != [4]byte{10, 201, 0, last} {
+			t.Fatalf("wrong DNS answer: %v", reply.Answers)
+		}
+	}
+	// Use a separate IP from both DNS answers. In whitelist mode the core
+	// can associate a literal address with its previously resolved domain.
+	const literal = "10.201.0.77"
+	echoHTTP := func(conn net.Conn, host string) {
+		t.Helper()
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		msg := "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+		if _, err := io.WriteString(conn, msg); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != msg {
+			t.Fatalf("HTTP echo: %v", err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		switchTo(companyDirect)
+		lookup(8)
+		before := direct.business.Load()
+		old, err := front.Dial("tcp", literal+":443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoHTTP(old, literal)
+		if direct.business.Load() != before+1 {
+			t.Fatal("company direct took wrong path")
+		}
+		count := native.queries.Load()
+		switchTo(companyVPN)
+		old.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err = old.Read(make([]byte, 1)); err == nil || os.IsTimeout(err) {
+			t.Fatalf("stale company stream: %v", err)
+		}
+		old.Close()
+		lookup(0)
+		gen := fmt.Sprintf("00000000-0000-4000-8000-%012d", 80+i)
+		activateCompanyGate(t, gate, claim, gen)
+		lookup(9)
+		if native.queries.Load() != count {
+			t.Fatal("VPN DNS escaped to direct resolver")
+		}
+		conn, err := front.Dial("tcp", name+":443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoCompany(t, conn)
+		conn.Close()
+		if direct.business.Load() != before+1 {
+			t.Fatal("company direct rule survived VPN switch")
+		}
+		if err = gate.command(ctx, companyCommand{ExpectedRevision: gate.snapshot().Revision, Generation: gen, Action: "block"}); err != nil {
+			t.Fatal(err)
+		}
+		switchTo(companyOff)
+		before = direct.business.Load()
+		conn, err = front.Dial("tcp", literal+":443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoHTTP(conn, literal)
+		conn.Close()
+		if direct.business.Load() != before {
+			t.Fatal("direct scope survived off")
+		}
+		lookup(8)
+		exact, err := front.Dial("tcp", name+":443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		echoHTTP(exact, name)
+		exact.Close()
+		if direct.business.Load() != before+1 {
+			t.Fatal("off did not restore the pre-existing direct domain")
+		}
+		echoCompany(t, primary)
 	}
 }

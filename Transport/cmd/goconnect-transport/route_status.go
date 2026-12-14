@@ -52,7 +52,11 @@ type coreConnections struct {
 	Connections []struct {
 		ID       string `json:"id"`
 		Metadata struct {
-			ProcessPath string `json:"processPath"`
+			ProcessPath       string `json:"processPath"`
+			Host              string `json:"host"`
+			SniffHost         string `json:"sniffHost"`
+			DestinationIP     string `json:"destinationIP"`
+			RemoteDestination string `json:"remoteDestination"`
 		} `json:"metadata"`
 		Chains []string `json:"chains"`
 	} `json:"connections"`

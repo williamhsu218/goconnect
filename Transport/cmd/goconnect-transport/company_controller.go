@@ -28,13 +28,15 @@ import (
 )
 
 type companyReservation struct {
-	Networks          []string         `json:"networks"`
-	Domains           []string         `json:"domains"`
-	DNSServers        []string         `json:"dnsServers"`
-	GatewayHost       string           `json:"gatewayHost"`
-	GatewayPort       uint16           `json:"gatewayPort"`
-	GatewayIPs        []string         `json:"gatewayIPs"`
-	AlternateGateways []companyGateway `json:"alternateGateways,omitempty"`
+	AccessMode        string                 `json:"accessMode,omitempty"`
+	LocalApprovals    []companyLocalApproval `json:"localApprovals,omitempty"`
+	Networks          []string               `json:"networks"`
+	Domains           []string               `json:"domains"`
+	DNSServers        []string               `json:"dnsServers"`
+	GatewayHost       string                 `json:"gatewayHost"`
+	GatewayPort       uint16                 `json:"gatewayPort"`
+	GatewayIPs        []string               `json:"gatewayIPs"`
+	AlternateGateways []companyGateway       `json:"alternateGateways,omitempty"`
 }
 type companyBackendClaim struct {
 	SocketPath     string   `json:"socketPath"`
@@ -46,27 +48,43 @@ type companyBackendClaim struct {
 	DNSServers     []string `json:"dnsServers"`
 }
 type companyRouteState struct {
-	Revision   uint64   `json:"revision"`
-	Generation string   `json:"generation"`
-	State      string   `json:"state"`
-	Message    string   `json:"message,omitempty"`
-	ProxyPort  uint16   `json:"proxyPort,omitempty"`
-	ProxyToken string   `json:"proxyToken,omitempty"`
-	DNSServers []string `json:"dnsServers,omitempty"`
+	AccessMode     string                 `json:"accessMode,omitempty"`
+	LocalApprovals []companyLocalApproval `json:"localApprovals,omitempty"`
+	Suppressed     int                    `json:"suppressed,omitempty"`
+	AccessRequest  string                 `json:"accessRequest,omitempty"`
+	AccessError    string                 `json:"accessError,omitempty"`
+	Revision       uint64                 `json:"revision"`
+	Generation     string                 `json:"generation"`
+	State          string                 `json:"state"`
+	Message        string                 `json:"message,omitempty"`
+	ProxyPort      uint16                 `json:"proxyPort,omitempty"`
+	ProxyToken     string                 `json:"proxyToken,omitempty"`
+	DNSServers     []string               `json:"dnsServers,omitempty"`
 }
 type companyCommand struct {
-	ExpectedRevision uint64               `json:"expectedRevision"`
-	Generation       string               `json:"generation"`
-	Action           string               `json:"action"`
-	Backend          *companyBackendClaim `json:"backend,omitempty"`
+	AccessMode       string                 `json:"accessMode,omitempty"`
+	LocalApprovals   []companyLocalApproval `json:"localApprovals,omitempty"`
+	ExpectedRevision uint64                 `json:"expectedRevision"`
+	Generation       string                 `json:"generation"`
+	Action           string                 `json:"action"`
+	Backend          *companyBackendClaim   `json:"backend,omitempty"`
 }
 
 func (r *companyReservation) validate() error {
 	if _, err := company.NewPolicy(company.Policy{Networks: r.Networks, Domains: r.Domains, DNSServers: r.DNSServers}); err != nil {
 		return err
 	}
-	if r.GatewayHost == "" || r.GatewayPort == 0 || len(r.GatewayIPs) == 0 || len(r.GatewayIPs) > 4 || len(r.GatewayHost) > 253 || strings.ContainsAny(r.GatewayHost, "\x00\r\n/@ ") {
+	if (r.mode() != companyVPN && r.mode() != companyDirect && r.mode() != companyOff) || len(r.LocalApprovals) > 32 || (len(r.LocalApprovals) > 0 && r.mode() != companyVPN) {
+		return errors.New("invalid company access mode")
+	}
+	if r.mode() != companyVPN && r.GatewayHost == "" && r.GatewayPort == 0 && len(r.GatewayIPs) == 0 && len(r.AlternateGateways) == 0 {
+		return nil
+	}
+	if r.GatewayHost == "" || r.GatewayPort == 0 || (len(r.GatewayIPs) == 0 && r.AccessMode == "") || len(r.GatewayIPs) > 4 || len(r.GatewayHost) > 253 || strings.ContainsAny(r.GatewayHost, "\x00\r\n/@ ") {
 		return errors.New("invalid company gateway")
+	}
+	if host, _ := netip.ParseAddr(r.GatewayHost); len(r.GatewayIPs) == 0 && !validDirectDomain(r.GatewayHost) && !host.Is4() {
+		return errors.New("invalid company gateway host")
 	}
 	for _, raw := range r.GatewayIPs {
 		a, e := netip.ParseAddr(raw)
@@ -102,6 +120,11 @@ func validateCompanyReservation(r routeRequest, local []localNetworkRoute, ts ta
 	if _, err := companyPlan(p.Networks, local, ts); err != nil {
 		return err
 	}
+	return validateCompanyScopes(r)
+}
+
+func validateCompanyScopes(r routeRequest) error {
+	p := r.Company
 	for _, scope := range p.Networks {
 		q, _ := netip.ParsePrefix(scope)
 		for _, reserved := range []string{systemCaptureAddress + "/30", systemCaptureIPv6 + "/126"} {
@@ -116,7 +139,7 @@ func validateCompanyReservation(r routeRequest, local []localNetworkRoute, ts ta
 		for _, scope := range p.Networks {
 			cidr, _ := netip.ParsePrefix(scope)
 			if cidr.Contains(a) && (raw == r.Gateway || containsString(p.GatewayIPs, raw)) {
-				return errors.New("company network contains VPN gateway")
+				return errors.New("公司范围包含 VPN 网关，请缩小公司网段。")
 			}
 		}
 	}
@@ -140,7 +163,7 @@ func validateCompanyReservation(r routeRequest, local []localNetworkRoute, ts ta
 		for _, resolver := range r.managedDNS.resolvers {
 			for _, s := range p.Domains {
 				if resolver.domain != "" && domainOverlap(s, resolver.domain) {
-					return errors.New("company scope conflicts with native scoped resolver")
+					return errors.New("公司域名与系统已有的专用 DNS 范围重叠，请检查网络设置。")
 				}
 			}
 		}
@@ -170,6 +193,7 @@ func directDomainOverlap(companySuffix string, d domainRule) bool {
 }
 
 type companyBackend struct {
+	local      []companyLocalApproval
 	claim      companyBackendClaim
 	policy     *company.Policy
 	generation string
@@ -178,6 +202,9 @@ type companyBackend struct {
 	flows      map[*companyFlow]bool
 }
 type companyGate struct {
+	access           companyAccessPlan
+	changeAccess     func(companyCommand) (companyAccessPlan, error)
+	accessFatal      error
 	mu               sync.Mutex
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -232,11 +259,13 @@ func newCompanyGate(parent context.Context, c *controlFiles, original originalNe
 	if err != nil {
 		return nil, err
 	}
-	g.outer, err = newCompanyOuterProxy(ctx, g.reservation, original.Interface, g.token, c.request.managedDNS)
+	if g.reservation.GatewayHost != "" {
+		g.outer, err = newCompanyOuterProxy(ctx, g.reservation, original.Interface, g.token, c.request.managedDNS)
+	}
 	if err != nil {
 		return nil, err
 	}
-	g.state = companyRouteState{State: "blocked", ProxyPort: g.outer.Port, ProxyToken: g.token}
+	g.state = companyRouteState{State: "blocked", AccessMode: g.reservation.mode()}
 	go func() {
 		_ = (&bridge.SOCKSServer{Token: g.token, Dialer: g, TCPDrainIdleTimeout: companyTCPDrainIdleTimeout}).Serve(ctx, companySOCKSListener{g.listener})
 	}()
@@ -375,7 +404,12 @@ func (g *companyGate) DialContext(ctx context.Context, network, address string) 
 	if !b.policy.AllowsIP(a) {
 		return nil, errors.New("company target outside approved scope")
 	}
-	remote, err := g.backendDial(ctx, b, network, net.JoinHostPort(a.String(), port))
+	var remote net.Conn
+	if approval, ok := localCompanyAddress(b.local, a); ok {
+		remote, err = dialApprovedLocal(ctx, approval, a, port)
+	} else {
+		remote, err = g.backendDial(ctx, b, network, net.JoinHostPort(a.String(), port))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -434,6 +468,9 @@ func (g *companyGate) command(ctx context.Context, cmd companyCommand) error {
 	defer g.mu.Unlock()
 	if cmd.ExpectedRevision != g.state.Revision || !canonicalCompanyGeneration(cmd.Generation) {
 		return errors.New("stale company transaction")
+	}
+	if cmd.AccessMode != "" || len(cmd.LocalApprovals) != 0 || (g.state.AccessMode != "" && g.state.AccessMode != companyVPN) {
+		return errors.New("company VPN is not selected")
 	}
 	if cmd.Action != "prepare" && cmd.Action != "commit" && cmd.Action != "block" {
 		return errors.New("invalid company transaction")
@@ -497,7 +534,7 @@ func (g *companyGate) command(ctx context.Context, cmd companyCommand) error {
 	if len(claim.RemoteNetworks) == 0 || len(claim.RemoteNetworks) > 256 || len(claim.RemoteExcluded) > 256 {
 		return fail(errors.New("missing or excessive server split scope"))
 	}
-	for _, scope := range g.reservation.Networks {
+	for _, scope := range g.vpnScopes() {
 		q, _ := netip.ParsePrefix(scope)
 		covered := false
 		for _, raw := range claim.RemoteNetworks {
@@ -543,7 +580,7 @@ func (g *companyGate) command(ctx context.Context, cmd companyCommand) error {
 		return fail(errors.New("company DNS unavailable"))
 	}
 	bctx, cancel := context.WithCancel(g.ctx)
-	b := &companyBackend{claim: claim, policy: policy, generation: cmd.Generation, ctx: bctx, cancel: cancel, flows: map[*companyFlow]bool{}}
+	b := &companyBackend{local: slices.Clone(g.access.local), claim: claim, policy: policy, generation: cmd.Generation, ctx: bctx, cancel: cancel, flows: map[*companyFlow]bool{}}
 	readyctx, done := context.WithTimeout(ctx, 6*time.Second)
 	defer done()
 	// Verify the server's kernel identity even for an IP-only scope.
@@ -624,7 +661,11 @@ func (g *companyGate) poll(c *controlFiles) {
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&cmd) == nil && decoder.Decode(new(any)) == io.EOF {
-			_ = g.command(g.ctx, cmd)
+			if cmd.Action == "access" {
+				g.switchAccess(cmd)
+			} else {
+				_ = g.command(g.ctx, cmd)
+			}
 		}
 	}
 	// A prepare/commit can outlive the first check; never publish a dead backend.
@@ -724,12 +765,15 @@ func (g *companyGate) serveDNSTCP() {
 	}
 }
 func (g *companyGate) configure(config map[string]any) {
+	g.configureScopes(config, g.vpnScopes())
+}
+func (g *companyGate) configureScopes(config map[string]any, networks []string) {
 	proxies := config["proxies"].([]map[string]any)
 	proxies = append(proxies, map[string]any{"name": "CompanyGate", "type": "socks5", "server": "127.0.0.1", "port": g.port, "username": "goconnect", "password": g.token, "udp": false})
 	config["proxies"] = proxies
 	rules := config["rules"].([]string)
 	companyRules := []string{}
-	for _, scope := range g.reservation.Networks {
+	for _, scope := range networks {
 		// Mihomo skips UDP-incompatible adapters during matching. Reject UDP
 		// explicitly so the TCP-only company gate cannot fall through to a
 		// public/default exit, including after deferred address resolution.
@@ -749,7 +793,7 @@ func (g *companyGate) configure(config map[string]any) {
 		}
 	}
 	sniff := config["sniffer"].(map[string]any)
-	sniff["skip-dst-address"] = g.reservation.Networks
+	sniff["skip-dst-address"] = networks
 	skipped := make([]string, 0, len(g.reservation.Domains))
 	for _, domain := range g.reservation.Domains {
 		skipped = append(skipped, "+."+domain)
@@ -759,6 +803,13 @@ func (g *companyGate) configure(config map[string]any) {
 	policies := dns["nameserver-policy"].(map[string]any)
 	filters, fakeIP := dns["fake-ip-filter"].([]string)
 	for _, suffix := range skipped {
+		// Also remove exact names and narrower search-domain policies.
+		for key := range policies {
+			k := strings.TrimPrefix(key, "+.")
+			if k == suffix[2:] || strings.HasSuffix(k, suffix[1:]) {
+				delete(policies, key)
+			}
+		}
 		policies[suffix] = []string{fmt.Sprintf("tcp://127.0.0.1:%d", g.dnsPort)}
 		if fakeIP && !slices.Contains(filters, suffix) {
 			filters = append(filters, suffix)
@@ -841,8 +892,11 @@ func (g *companyGate) probeDNS(ctx context.Context, b *companyBackend) error {
 	return errors.New("company TCP DNS unavailable")
 }
 
-func (g *companyGate) installDNS() error {
+func (g *companyGate) installDNS(checkSession func() error) error {
 	for _, domain := range g.reservation.Domains {
+		if err := checkSession(); err != nil {
+			return err
+		}
 		lease, err := acquireManagedDNS(g.dnsPort, domain)
 		if err != nil {
 			return err

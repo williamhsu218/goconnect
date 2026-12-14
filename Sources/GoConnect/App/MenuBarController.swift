@@ -209,7 +209,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 : "断开当前连接后可切换线路"
             add(reason, enabled: false)
         }
-        if store.companyConfiguration.enabled {
+        if store.companyAccessMode == .direct {
+            menu.addItem(.separator())
+            add("公司网络 · 公司内网直连", symbol: "building.2", enabled: false)
+        } else if store.companyAccessMode == .vpn {
             menu.addItem(.separator())
             add("公司副连接 · " + store.company.statusTitle, symbol: "building.2", enabled: false)
             let currentID = store.company.activeProfileID ?? store.selectedCompanyProfileID

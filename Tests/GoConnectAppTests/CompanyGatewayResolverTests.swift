@@ -23,11 +23,12 @@ final class CompanyGatewayResolverTests: XCTestCase {
 
     func testVLESSAndHY2ReserveTheSameCompanyGatewayAndScope() async throws {
         let (configuration, company) = fixture()
-        let expected = CompanyReservation(networks: company.networks, domains: company.domains, dnsServers: [],
-                                          gatewayHost: "192.0.2.7", gatewayPort: 8443, gatewayIPs: ["192.0.2.7"])
+        var expected = CompanyReservation(networks: company.networks, domains: company.domains, dnsServers: [],
+                                          gatewayHost: "192.0.2.7", gatewayPort: 8443, gatewayIPs: [])
+        expected.accessMode = .vpn
         for kind in ["vless", "hysteria2"] {
             let node = SubscriptionNode(name: "Primary", type: kind, proxy: ["type": .string(kind)])
-            let reservation = try await CompanyGatewayResolver.reservation(company, configuration: configuration, primaryNode: node)
+            let reservation = try CompanyGatewayResolver.reservation(company, configuration: configuration, primaryNode: node)
             XCTAssertEqual(reservation, expected, kind)
         }
     }
@@ -38,7 +39,7 @@ final class CompanyGatewayResolverTests: XCTestCase {
         let mismatched = SubscriptionNode(name: "Primary", type: "vless", proxy: ["type": .string("trojan")])
         for node in [nil, unsupported, mismatched] {
             do {
-                _ = try await CompanyGatewayResolver.reservation(company, configuration: configuration, primaryNode: node)
+                _ = try CompanyGatewayResolver.reservation(company, configuration: configuration, primaryNode: node)
                 XCTFail("Unexpected company reservation for \(String(describing: node?.type))")
             } catch CompanyConnectionError.invalid(let message) {
                 XCTAssertTrue(message.contains("HY2") && message.contains("VLESS"))

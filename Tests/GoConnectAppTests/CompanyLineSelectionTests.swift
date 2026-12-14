@@ -14,7 +14,7 @@ final class CompanyLineSelectionTests: XCTestCase {
     private func fixture() async throws -> (AppStore, Events) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let store = AppStore(dataDirectory: root, diagnostics: FaultDiagnostics(directory: root.appendingPathComponent("logs")), refreshRuntime: false)
+        let store = AppStore(dataDirectory: root, diagnostics: FaultDiagnostics(directory: root.appendingPathComponent("logs")), refreshRuntime: false, discoverCompanyLocalRoutes: { _ in [] })
         let events = Events()
         store.company = CompanyConnectionStore(actions: .init(start: { profile, password, _, _ in
             events.starts.append(profile); events.secrets.append(password)
@@ -39,7 +39,7 @@ final class CompanyLineSelectionTests: XCTestCase {
         store.companyConfiguration = company
         try store.companyFile.save(company)
         let node = SubscriptionNode(name: "Primary", type: "vless", proxy: ["type": .string("vless")])
-        store.companyReservation = try await CompanyGatewayResolver.reservation(company, configuration: config, primaryNode: node)
+        store.companyReservation = try CompanyGatewayResolver.reservation(company, configuration: config, primaryNode: node)
         store.phase = "connected"
         store.connectedAt = Date()
         store.routeSnapshot = try JSONDecoder().decode(RouteSnapshot.self, from: Data("""
@@ -177,6 +177,32 @@ final class CompanyLineSelectionTests: XCTestCase {
         store.connectCompany()
         XCTAssertFalse(store.company.passwordRequested)
         XCTAssertTrue(events.starts.isEmpty)
+    }
+
+    func testLeavingVPNWaitsForRevocationAndTransportExit() async throws {
+        let (store, events) = try await fixture()
+        store.routeSnapshot?.company?.accessMode = .vpn
+        store.connectCompany()
+        store.company.password = "fixture"
+        store.company.submitPassword()
+        let generation = attach(store)
+        store.chooseCompanyAccess(.direct)
+        XCTAssertEqual(events.blocked, [generation])
+        XCTAssertFalse(store.canSelectCompanyLine)
+        XCTAssertEqual(store.companyAccessChange?.sent, false)
+        XCTAssertEqual(store.companyAccessMode, .vpn)
+        route(store, "blocked", generation)
+        store.advanceCompanyAccess()
+        XCTAssertEqual(events.stops, 1)
+        XCTAssertEqual(store.companyAccessChange?.sent, false)
+        store.company.handle(TransportEvent(event: "stopped"), generation: generation)
+        store.advanceCompanyAccess()
+        // This fixture has no service. A missing acknowledgement cannot
+        // silently display the requested mode or relax VPN protection.
+        XCTAssertNil(store.companyAccessChange)
+        XCTAssertNotNil(store.companyAccessIssue)
+        XCTAssertEqual(store.companyAccessMode, .vpn)
+        XCTAssertEqual(store.phase, "connected")
     }
 
     func testOptionalGatewaysNeverCrowdOutExistingRouteRules() async throws {

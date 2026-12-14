@@ -253,8 +253,9 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 	r.originalIPv4Only = len(directRoutes) == 1 && directRoutes[0].Prefix == "0.0.0.0/0"
 	exitLog.stage = "config"
 	if r.Company != nil {
-		if e = validateCompanyReservation(r, local, ts); e != nil {
-			return e
+		plan, planErr := connection.companyPlanFor(r)
+		if planErr != nil {
+			return planErr
 		}
 		// Eight capture/default records plus primary and up to four company host pins
 		// stay within the strict 16-entry recovery journal.
@@ -265,10 +266,13 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 		if e != nil {
 			return e
 		}
+		companyGate.publishAccess(plan)
 	}
-	configuration := makeTransparentConfig(r, device, port, original, local, ts)
+	var configuration map[string]any
 	if companyGate != nil {
-		companyGate.configure(configuration)
+		configuration = connection.companyConfig(companyGate.access, companyGate)
+	} else {
+		configuration = makeTransparentConfig(r, device, port, original, local, ts)
 	}
 	config, e := json.Marshal(configuration)
 	if e != nil {
@@ -343,6 +347,9 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 		case <-ticks:
 			if companyGate != nil {
 				companyGate.poll(c)
+				if companyGate.accessFatal != nil {
+					return exitLog.fail("config", errors.New("无法确认公司访问规则，停止本次连接"))
+				}
 			}
 			if checkLease() != nil {
 				return nil
@@ -439,10 +446,13 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 						return e
 					}
 				}
-				if companyGate != nil {
-					if e = companyGate.installDNS(); e != nil {
+				if companyGate != nil && companyGate.access.mode == companyVPN {
+					if e = companyGate.installDNS(checkLease); e != nil {
 						return exitLog.fail("dns_install_failed", e)
 					}
+				}
+				if companyGate != nil && r.Company.AccessMode != "" {
+					companyGate.changeAccess = connection.accessSwitcher(ctx, r, companyGate, file, checkLease)
 				}
 				active = true
 				state.State = "ready"
@@ -487,7 +497,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 						exitLog.capture("network_unavailable", networkErr, diagnosticDetails{ExpectedInterface: original.Interface})
 						return errPhysicalNetworkChanged
 					}
-					if networkErr == nil && now != original {
+					if networkErr == nil && (now != original || (companyGate != nil && !companyGate.localApprovalsIntact(original.Interface))) {
 						exitLog.capture("network_changed", nil, diagnosticDetails{ExpectedInterface: original.Interface, ActualInterface: now.Interface, GatewayChanged: now.Gateway != original.Gateway})
 						return errPhysicalNetworkChanged
 					}

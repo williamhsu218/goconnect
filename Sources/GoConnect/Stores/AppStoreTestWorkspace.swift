@@ -4,7 +4,7 @@ import GoConnectCore
 extension AppStore {
     var companyConfigurationIssue: String? {
         guard companyConfigurationReadable else { return "公司配置无法读取；请保留原文件并检查诊断。" }
-        guard companyConfiguration.enabled else { return nil }
+        guard companyConfiguration.accessMode != .off else { return nil }
         do { _ = try companyConfiguration.validated(in: configuration); return nil }
         catch { return error.localizedDescription }
     }

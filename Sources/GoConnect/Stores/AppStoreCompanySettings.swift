@@ -4,7 +4,7 @@ import GoConnectCore
 extension AppStore {
     /// Keep controls visible throughout authentication, teardown and quarantine.
     var showsCompanyConnection: Bool {
-        companyConfiguration.enabled || company.isRunning || company.busy
+        companyConfiguration.accessMode != .off || hasCompanyScope || company.isRunning || company.busy
     }
 
     // Online selections belong to this primary session. The saved default and
@@ -20,24 +20,23 @@ extension AppStore {
     }
 
     func protectsCompanyProfile(_ id: UUID) -> Bool {
-        id == company?.activeProfileID || (busy && companyConfiguration.enabled &&
+        id == company?.activeProfileID || (busy && (companyConfiguration.enabled || hasCompanyScope || companyReservation != nil) &&
             (id == companyConfiguration.companyProfileID || id == sessionCompanyProfileID))
     }
 
     var hasCompanySession: Bool {
-        companyConfiguration.enabled && companyReservation != nil && routeSnapshot?.company != nil &&
-            ["connected", "reconnecting"].contains(phase)
+        hasCompanyAccessSession && companyAccessMode == .vpn
     }
 
-    private var companySessionReady: Bool {
-        hasCompanySession && phase == "connected" && !testOnly && !recoveryRequired && !networkRecoveryActive &&
+    var companyControlsReady: Bool {
+        hasCompanyAccessSession && phase == "connected" && !testOnly && !recoveryRequired && !networkRecoveryActive &&
             !networkService.working && !passwordRequested && !updateOperationBlocked &&
             configurationReadable && companyConfigurationReadable && profileDraft == nil && !companyDraftOpen &&
             routeSnapshot?.state == "ready"
     }
 
     private var companyRouteReady: Bool {
-        guard companySessionReady, let state = routeSnapshot?.company,
+        guard companyControlsReady, hasCompanySession, companyAccessChange == nil, let state = routeSnapshot?.company,
               let port = state.proxyPort, port != 0, state.proxyToken?.isEmpty == false else { return false }
         if company.phase == "connected" {
             return state.state == "active" && UUID(uuidString: state.generation) == company.generation
@@ -65,6 +64,7 @@ extension AppStore {
         guard companyRouteReady, let line = selectedCompanyLine, line.profile == profile,
               isReservedCompanyLine(line), let reservation = companyReservation else { return false }
         var value = companyConfiguration
+        value.accessMode = .vpn
         value.companyProfileID = profile.id
         guard let checked = try? value.validated(in: configuration) else { return false }
         return checked.networks == reservation.networks && checked.domains == reservation.domains &&
@@ -103,8 +103,8 @@ extension AppStore {
         if updateOperationBlocked {
             return "正在准备安装更新，完成后可调整。"
         }
-        if hasCompanySession {
-            return "本次选线不改变默认线路。断开主线路后可修改网段、域名和 DNS。"
+        if hasCompanyAccessSession {
+            return "在线切换只影响本次主连接。断开主线路后可编辑默认方式、网段和 DNS。"
         }
         if busy || company.isRunning || company.busy {
             return "请先断开主、副连接，再调整此功能。"
@@ -123,8 +123,10 @@ extension AppStore {
             throw CompanyConnectionError.invalid("请先结束连接、配置编辑或更新，再关闭公司副连接。")
         }
         var value = companyConfiguration
-        value.enabled = false
+        value.accessMode = .off
         try companyFile.save(value)
+        companyLocalApproval = []
+        companyAccessIssue = nil
         companyConfiguration = value
     }
 }

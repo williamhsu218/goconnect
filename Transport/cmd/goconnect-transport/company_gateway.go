@@ -42,7 +42,7 @@ func (r companyReservation) outerTargets(token string, lookup companyGatewayLook
 			host: strings.ToLower(g.Host), port: g.Port, networks: r.Networks, lookup: lookup,
 			authorization: "Basic " + base64.StdEncoding.EncodeToString([]byte("goconnect:"+g.ProxyToken)),
 		}
-		if i == 0 {
+		if i == 0 && (len(r.GatewayIPs) > 0 || r.AccessMode == "") {
 			if err := target.pin(r.GatewayIPs); err != nil {
 				return nil, err
 			}

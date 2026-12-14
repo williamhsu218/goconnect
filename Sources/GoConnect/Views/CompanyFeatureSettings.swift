@@ -5,7 +5,6 @@ struct CompanyFeatureSettings: View {
     @Bindable var store: AppStore
     var showMainWindow: () -> Void = {}
     @State private var configuring = false
-    @State private var error: String?
 
     private var config: CompanyConnectionConfiguration {
         store.companyConfiguration
@@ -25,31 +24,34 @@ struct CompanyFeatureSettings: View {
     }
 
     var body: some View {
-        Section("公司副连接") {
-            Toggle("启用公司副连接", isOn: Binding(
-                get: { config.enabled },
-                set: { enabled in
-                    error = nil
-                    if enabled {
-                        configuring = true
-                    } else {
-                        do { try store.disableCompanyConnection() }
-                        catch { self.error = error.localizedDescription }
-                    }
+        Section(store.hasCompanyAccessSession ? "公司网络 · 本次访问方式" : "公司网络") {
+            if store.hasCompanyScope {
+                CompanyAccessPicker(store: store)
+            } else if config.accessMode != .off {
+                Button("关闭公司网络并保留配置") {
+                    do { try store.disableCompanyConnection() }
+                    catch { store.companyAccessIssue = error.localizedDescription }
                 }
-            ))
-            .disabled(!store.canEditCompanyConnectionSettings)
-            .accessibilityIdentifier("CompanyConnectionFeatureEnabled")
+                .appActionStyle().disabled(!store.canEditCompanyConnectionSettings)
+                if let issue = store.companyAccessIssue { InlineNotice(text: issue) }
+            } else if !hasSavedScope {
+                Button("设置公司网络…", systemImage: "building.2") { configuring = true }
+                    .appActionStyle()
+                    .disabled(!store.canEditCompanyConnectionSettings)
+            }
 
             if hasSavedScope {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(configuredLineName.map { store.hasCompanySession ? "默认线路 · " + $0 : $0 } ?? "尚未选择公司线路")
+                            Text(configuredLineName.map { "副线路 · " + $0 } ?? "未配置副 VPN 线路")
                                 .font(.callout.weight(.medium))
                                 .lineLimit(1)
-                            if config.enabled {
-                                StatusPill(title: "已启用", symbol: "checkmark.circle.fill", color: AppTheme.success)
+                            if store.hasCompanyAccessSession {
+                                Text("默认方式 · " + config.accessMode.title)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
                             }
                         }
                         Text("\(config.networks.count) 个网段 · \(config.domains.count) 个域名 · \(dnsSummary)")
@@ -57,7 +59,7 @@ struct CompanyFeatureSettings: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
-                    if !store.hasCompanySession {
+                    if !store.hasCompanyAccessSession {
                         Button("配置…", systemImage: "slider.horizontal.3") { configuring = true }
                             .appActionStyle()
                             .disabled(!store.canEditCompanyConnectionSettings)
@@ -95,18 +97,15 @@ struct CompanyFeatureSettings: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("默认关闭。开启并保存后在连接页和菜单栏显示入口；关闭后保留已有配置。")
+                Text("关闭后保留公司范围和默认线路。内网直连仅适用于可信的公司网络。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let error {
-                InlineNotice(text: error)
-            }
         }
         .sheet(isPresented: $configuring) {
-            CompanyConnectionSettings(store: store, initiallyEnabled: true)
+            CompanyConnectionSettings(store: store, initiallyEnabled: hasSavedScope ? nil : true)
         }
     }
 }

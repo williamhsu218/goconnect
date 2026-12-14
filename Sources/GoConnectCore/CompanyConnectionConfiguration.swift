@@ -1,10 +1,39 @@
 import Foundation
 import Darwin
 
+public enum CompanyAccessMode: String, CaseIterable, Codable, Sendable {
+    case off, direct, vpn
+    public var title: String {
+        switch self {
+        case .off: "关闭"
+        case .direct: "公司内网直连"
+        case .vpn: "公司副 VPN"
+        }
+    }
+}
+
+public struct CompanyLocalApproval: Codable, Equatable, Sendable {
+    public let network: String
+    public let interface: String
+    public let address: String
+    public init(network: String, interface: String, address: String) {
+        self.network = network
+        self.interface = interface
+        self.address = address
+    }
+}
+
 /// Separate sidecar; schema-7 main configuration remains readable by 1.0.8.
 public struct CompanyConnectionConfiguration: Codable, Equatable, Sendable {
     public var schemaVersion = 1
+    // Retain the old VPN bit for migration and rollback. No session-local
+    // network approval or physical address is ever persisted here.
     public var enabled = false
+    private var directAccess: Bool?
+    public var accessMode: CompanyAccessMode {
+        get { enabled ? .vpn : directAccess == true ? .direct : .off }
+        set { enabled = newValue == .vpn; directAccess = newValue == .direct ? true : nil }
+    }
     public var primaryProfileID: UUID?
     public var companyProfileID: UUID?
     public var networks: [String] = []
@@ -14,14 +43,18 @@ public struct CompanyConnectionConfiguration: Codable, Equatable, Sendable {
     public init() {}
     public func validated(in configuration: Configuration) throws -> CompanyConnectionConfiguration {
         guard schemaVersion == 1 else { throw CompanyConnectionError.invalid("不支持的公司连接配置版本。") }
-        guard enabled else { return self }
-        guard let primaryProfileID, let companyProfileID, primaryProfileID != companyProfileID,
-              configuration.activeProfileID == primaryProfileID,
-              let primary = configuration.connections.first(where: { $0.id == primaryProfileID }), primary.subscription != nil,
-              let company = configuration.connections.first(where: { $0.id == companyProfileID }), company.subscription == nil else {
-            throw CompanyConnectionError.invalid("请选择 HY2 或 VLESS 订阅节点作为主线路，并选择独立的 AnyConnect 公司线路。")
+        guard accessMode != .off else { return self }
+        guard let primaryProfileID, configuration.activeProfileID == primaryProfileID,
+              configuration.activeConnection.subscription != nil else {
+            throw CompanyConnectionError.invalid("请选择 HY2 或 VLESS 订阅节点作为主线路。")
         }
-        _ = try company.profile.validatedServer()
+        if accessMode == .vpn {
+            guard let companyProfileID, primaryProfileID != companyProfileID,
+                  let company = configuration.connections.first(where: { $0.id == companyProfileID }), company.subscription == nil else {
+                throw CompanyConnectionError.invalid("请选择独立的 AnyConnect 公司线路。")
+            }
+            _ = try company.profile.validatedServer()
+        }
         guard !networks.isEmpty, networks.count <= 32, domains.count <= 32, dnsServers.count <= 4 else {
             throw CompanyConnectionError.invalid("请填写 1–32 个明确公司网段；域名最多 32 个，DNS 最多 4 个。")
         }
@@ -94,6 +127,8 @@ public struct CompanyGateway: Codable, Equatable, Sendable {
 }
 
 public struct CompanyReservation: Codable, Equatable, Sendable {
+    public var accessMode: CompanyAccessMode?
+    public var localApprovals: [CompanyLocalApproval]?
     public var networks: [String]
     public var domains: [String]
     public var dnsServers: [String]
@@ -120,6 +155,11 @@ public struct CompanyBackendClaim: Codable, Equatable, Sendable {
     }
 }
 public struct CompanyRouteState: Codable, Equatable, Sendable {
+    public var accessMode: CompanyAccessMode?
+    public var localApprovals: [CompanyLocalApproval]?
+    public var suppressed: Int?
+    public var accessRequest: String?
+    public var accessError: String?
     public var revision: UInt64
     public var generation: String
     public var state: String
