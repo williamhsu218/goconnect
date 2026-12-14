@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>GoConnect updates</title>
+    <link>https://github.com/williamhsu218/goconnect/releases</link>
+    <description>GoConnect signed updates</description>
+    <item>
+      <title>GoConnect 2.2.9</title>
+      <pubDate>Mon, 14 Dec 2026 01:58:52 +0000</pubDate>
+      <sparkle:version>94</sparkle:version>
+      <sparkle:shortVersionString>2.2.9</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description>公司网段和域名只需配置一次。主 VPN 在线时可切换公司内网直连和公司副 VPN，并可确认本次本地直连例外。请先保存线路草稿，准备好断开 VPN 后再确认安装重启。更新后请按「诊断」提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.9/GoConnect-2.2.9-macos-arm64.zip" length="36646118" type="application/octet-stream" sparkle:edSignature="mf5X3VL/0/M0QX/SzkdlGa7rWd08xQQ+BOs53VlEseniMgMBChNX4n3sqyjZVECoCoLF6CCr/5vpl6DiHtQfBw=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: aRQ4PD3LIPyDzoB3ZGYYjDZHydks6CEGKzygnix028VOdxb3EVmHcpx/HjWVWIq6EF2GEkI6JfQynmAtHK9MAA==
+length: 1477
+-->
