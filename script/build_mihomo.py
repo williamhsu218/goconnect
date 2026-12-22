@@ -18,7 +18,7 @@ def digest(path):
 
 def load_lock(path):
     lock = json.loads(path.read_text())
-    if (lock["version"] != "1.19.34" or lock["buildVersion"] != "v1.19.34-goconnect2"
+    if (lock["version"] != "1.19.34" or lock["buildVersion"] != "v1.19.34-goconnect3"
             or lock["url"] != "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v1.19.34"
             or lock["tags"] != ["with_gvisor"]):
         raise ValueError("Unexpected Mihomo source/build identity")

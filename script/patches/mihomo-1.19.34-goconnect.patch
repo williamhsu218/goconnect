@@ -839,16 +839,76 @@
  	return
  }
  
-@@ -437,7 +454,7 @@
+@@ -437,15 +454,18 @@
  		return
  	}
  
 -	key := packet.Key()
 +	key := goConnectUDPKey(packet.Key(), metadata)
++	var queue *packetSender
  	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
  		sender := newPacketSender()
++		queue = sender
  		if sniffingEnable && snifferDispatcher.Enable() {
-@@ -558,7 +575,10 @@
+ 			return snifferDispatcher.UDPSniff(packet, sender)
+ 		}
+ 		return sender
+ 	})
+ 	if !loaded {
++		owner, ownerKey := sender, key
+ 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
+ 			originMetadata := metadata  // save origin metadata
+ 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+@@ -461,6 +481,18 @@
+ 			if err != nil {
+ 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
+ 				return nil, nil, err
++			}
++
++			if exitKey := goConnectUDPExitKey(packet.Key(), originMetadata, metadata, proxy); exitKey != "" {
++				exit, exists := natTable.GetOrCreate(exitKey, func() C.PacketSender {
++					return &goConnectUDPExit{packetSender: newPacketSender(), adapter: proxy}
++				})
++				go queue.forwardGoConnectUDP(key, sender, exit.(*goConnectUDPExit))
++				if exists {
++					// The shared writer already owns its dial and read loop.
++					return nil, nil, nil
++				}
++				owner, ownerKey = exit, exitKey
+ 			}
+ 
+ 			dialMetadata := metadata.Pure()
+@@ -478,22 +510,24 @@
+ 
+ 			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
+ 
+-			sender.AddMapping(originMetadata, dialMetadata)
++			owner.AddMapping(originMetadata, dialMetadata)
+ 			oAddrPort := dialMetadata.AddrPort()
+ 			writeBackProxy := nat.NewWriteBackProxy(packet)
+ 
+-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
++			go handleUDPToLocal(writeBackProxy, pc, owner, ownerKey, oAddrPort)
+ 			return pc, writeBackProxy, nil
+ 		}
+ 
+ 		go func() {
+ 			pc, proxy, err := dial()
+ 			if err != nil {
+-				sender.Close()
+-				natTable.Delete(key)
++				owner.Close()
++				natTable.Delete(ownerKey)
+ 				return
+ 			}
+-			sender.Process(pc, proxy)
++			if pc != nil {
++				owner.Process(pc, proxy)
++			}
+ 		}()
+ 	}
+ 	sender.Send(packet) // nonblocking
+@@ -558,7 +592,10 @@
  	}
  
  	dialMetadata := metadata
@@ -860,7 +920,7 @@
  		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
  			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
  				dialMetadata.DstIP = dstIp
-@@ -704,6 +724,9 @@
+@@ -704,6 +741,9 @@
  				return rematchProxy, rematchRule, nil
  			}
  			log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
@@ -870,6 +930,196 @@
  			continue
  		}
  		return proxies["DIRECT"], nil, nil
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -26,7 +26,7 @@
+ 
+ // newPacketSender return a chan based C.PacketSender
+ // It ensures that packets can be sent sequentially and without blocking
+-func newPacketSender() C.PacketSender {
++func newPacketSender() *packetSender {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	ch := make(chan C.PacketAdapter, senderCapacity)
+ 	return &packetSender{
+--- /dev/null
++++ b/tunnel/goconnect_udp.go
+@@ -0,0 +1,88 @@
++package tunnel
++
++import (
++	"fmt"
++	"net/netip"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// This is a second key, computed only AFTER sniffing and matching each target.
++// Only the primary SOCKS adapter accepts datagrams for multiple peers. Keep
++// direct, company, rematched DNS, and translated addresses on their own paths.
++func goConnectUDPExitKey(source string, original, matched *C.Metadata, proxy C.Proxy) string {
++	if matched.NetWork != C.UDP || proxy == nil || proxy.Type() != C.Socks5 || proxy.Name() != "GoConnect" ||
++		(matched.Type != C.TUN && matched.Type != C.SOCKS5) ||
++		!original.DstIP.IsValid() || original.DstIP != matched.DstIP || original.DstPort != matched.DstPort ||
++		original.Host != "" || matched.Host != "" || matched.SniffHost != "" ||
++		matched.SpecialProxy != "" || matched.DstPort == 0 {
++		return ""
++	}
++	configMux.RLock()
++	_, scoped := subRules["goconnect-udp-destinations"]
++	_, reuse := subRules["goconnect-udp-shared-exit"]
++	configMux.RUnlock()
++	if !scoped || !reuse {
++		return ""
++	}
++
++	// Adapter identity separates a new config from in-flight sessions. Include
++	// the inbound listener, user, and process when known, even on the same port.
++	return fmt.Sprintf("gc-exit|%p|%d|%q|%q|%s|%d|%d|%q|%q|%q|%d", proxy,
++		matched.Type, matched.InName, matched.InUser, matched.InIP, matched.InPort,
++		matched.Uid, matched.ProcessPath, matched.Process, source, matched.DstIP.BitLen())
++}
++
++// The regular destination queue still owns sniffing and rule selection. Its
++// packets join a single writer only once the exit is known. A busy socket must
++// not retain every ICE candidate it has ever contacted.
++func (s *packetSender) forwardGoConnectUDP(key string, route C.PacketSender, exit *goConnectUDPExit) {
++	defer func() {
++		route.Close()
++		natTable.Delete(key)
++	}()
++	last := time.Now()
++	idle := time.NewTimer(udpTimeout)
++	defer idle.Stop()
++	for {
++		select {
++		case <-exit.ctx.Done():
++			return
++		case <-s.ctx.Done():
++			return
++		case <-idle.C:
++			remaining := udpTimeout - time.Since(last)
++			if remaining <= 0 {
++				return
++			}
++			idle.Reset(remaining)
++		case packet := <-s.ch:
++			last = time.Now()
++			exit.Send(packet)
++		}
++	}
++}
++
++// Only unmodified literal IPs enter this queue. No per-peer address translation
++// or second DNS lookup is needed. The peer address on each reply is preserved.
++type goConnectUDPExit struct {
++	*packetSender
++	// Retain the exact adapter for the lifetime of its pointer-based key.
++	adapter C.Proxy
++}
++
++func (s *goConnectUDPExit) Process(pc C.PacketConn, writer C.WriteBackProxy) {
++	for {
++		select {
++		case <-s.ctx.Done():
++			return
++		case p := <-s.ch:
++			writer.UpdateWriteBack(p)
++			_ = handleUDPToRemote(p, pc, p.Metadata().UDPAddr())
++			p.Drop()
++		}
++	}
++}
++
++func (*goConnectUDPExit) RestoreReadFrom(addr netip.Addr) netip.Addr { return addr }
+--- /dev/null
++++ b/tunnel/goconnect_udp_test.go
+@@ -0,0 +1,85 @@
++package tunnel
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++type gcTestProxy struct {
++	C.Proxy
++	label string
++	kind  C.AdapterType
++}
++
++func (p *gcTestProxy) Name() string        { return p.label }
++func (p *gcTestProxy) Type() C.AdapterType { return p.kind }
++
++func TestGoConnectUDPSharedExit(t *testing.T) {
++	old := subRules
++	defer func() { subRules = old }()
++	const src = "192.0.2.3:40200"
++	p := &gcTestProxy{label: "GoConnect", kind: C.Socks5}
++	a := &C.Metadata{Type: C.TUN, NetWork: C.UDP, DstIP: netip.MustParseAddr("198.51.100.4"), DstPort: 19302, ProcessPath: "/test/one", Uid: 501, InName: "capture"}
++	subRules = map[string][]C.Rule{"goconnect-udp-destinations": nil}
++	if goConnectUDPExitKey(src, a, a, p) != "" {
++		t.Fatal("legacy destination key opted in")
++	}
++	subRules["goconnect-udp-shared-exit"] = nil
++	key := goConnectUDPExitKey(src, a, a, p)
++	b := a.Clone()
++	b.DstIP = netip.MustParseAddr("203.0.113.10")
++	b.DstPort = 39722
++	if key == "" || key != goConnectUDPExitKey(src, b, b, p) || goConnectUDPKey(src, a) == goConnectUDPKey(src, b) {
++		t.Fatal("expected separate decisions with a common primary exit")
++	}
++	if goConnectUDPExitKey("192.0.2.3:40201", a, a, p) == key {
++		t.Fatal("other socket shared")
++	}
++	for _, change := range []func(*C.Metadata){
++		func(m *C.Metadata) { m.InName = "another" }, func(m *C.Metadata) { m.InPort++ }, func(m *C.Metadata) { m.Uid++ },
++		func(m *C.Metadata) { m.InUser = "other" }, func(m *C.Metadata) { m.ProcessPath = "/test/two" },
++		func(m *C.Metadata) { m.DstIP = netip.MustParseAddr("2001:db8::7") }} {
++		m := a.Clone()
++		change(m)
++		if goConnectUDPExitKey(src, m, m, p) == key {
++			t.Fatal("different source context or address family shared")
++		}
++	}
++	for _, x := range []*gcTestProxy{{label: "GoConnect", kind: C.Socks5}, {label: "GoConnect", kind: C.Direct}, {label: "CompanyGate", kind: C.Socks5}, {label: "OriginalNetwork", kind: C.Socks5}, {label: "REJECT", kind: C.Reject}} {
++		if goConnectUDPExitKey(src, a, a, x) == key {
++			t.Fatal("other exit shared", x.label)
++		}
++	}
++	for _, change := range []func(*C.Metadata){
++		func(m *C.Metadata) { m.Host = "internal.example" }, func(m *C.Metadata) { m.SniffHost = "service.example" },
++		func(m *C.Metadata) { m.DstIP = b.DstIP }, func(m *C.Metadata) { m.SpecialProxy = "CompanyGate" },
++		func(m *C.Metadata) { m.NetWork = C.TCP }, func(m *C.Metadata) { m.Type = C.TPROXY }} {
++		m := a.Clone()
++		change(m)
++		if goConnectUDPExitKey(src, a, m, p) != "" {
++			t.Fatal("non-literal or special route shared")
++		}
++	}
++}
++func TestGoConnectUDPExitCloseReleasesRoutes(t *testing.T) {
++	group := &goConnectUDPExit{packetSender: newPacketSender()}
++	s := newPacketSender()
++	key := "gc-route-unit"
++	natTable.GetOrCreate(key, func() C.PacketSender { return s })
++	done := make(chan struct{})
++	go func() { defer close(done); s.forwardGoConnectUDP(key, s, group) }()
++	group.Close()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("route outlived failed/shared dial")
++	}
++	defer natTable.Delete(key)
++	next, loaded := natTable.GetOrCreate(key, func() C.PacketSender { return newPacketSender() })
++	defer next.Close()
++	if loaded || s.ctx.Err() == nil {
++		t.Fatal("stale UDP destination after exit closed")
++	}
++}
 --- a/adapter/outbound/vless.go
 +++ b/adapter/outbound/vless.go
 @@ -14,6 +14,7 @@

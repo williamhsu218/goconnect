@@ -236,7 +236,10 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 		if !ok {
 			subRules = map[string][]string{}
 		}
-		subRules[udpDestinationRules] = []string{"MATCH,REJECT"} // Capability marker, never selected.
+		subRules[udpDestinationRules] = []string{"MATCH,REJECT"} // Capability markers, never selected.
+		// Only after the final rule selects the primary SOCKS5 exit can
+		// unmodified IP peers on the same application socket share a port.
+		subRules[udpSharedExitRules] = []string{"MATCH,REJECT"}
 		c["sub-rules"] = subRules
 	}
 	if r.mode() == modeWhitelist {
@@ -276,6 +279,7 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 const nativeAddressRules = "goconnect-native-addresses"
 const proxyAddressRules = "goconnect-proxy-addresses"
 const udpDestinationRules = "goconnect-udp-destinations"
+const udpSharedExitRules = "goconnect-udp-shared-exit"
 
 func hasTransparentAddressRules(r routeRequest, local []localNetworkRoute, ts tailscaleBypass) bool {
 	if len(local) > 0 || len(ts.Prefixes) > 0 || len(r.RemoteNetworks) > 0 || r.Company != nil {

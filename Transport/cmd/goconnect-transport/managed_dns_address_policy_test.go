@@ -171,7 +171,22 @@ func (f *addressPolicyDNS) upstream() []string {
 	return []string{fmt.Sprintf("udp://127.0.0.1:%d", f.port)}
 }
 
+// Each SOCKS5 UDP association opens one control connection to the chosen exit.
+type countedPolicyListener struct {
+	net.Listener
+	accepted atomic.Int32
+}
+
+func (l *countedPolicyListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return c, err
+}
+
 type addressPolicyCore struct {
+	primary               *countedPolicyListener
 	listed, unlisted, dns uint16
 	native, proxied       *addressPolicyDNS
 	seen                  map[string]chan string
@@ -282,6 +297,10 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 			dialer.dns = fmt.Sprintf("127.0.0.1:%d", f.proxied.port)
 		}
 		f.seen[name] = dialer.seen
+		if name == "GoConnect" {
+			f.primary = &countedPolicyListener{Listener: listener}
+			listener = f.primary
+		}
 		go (&bridge.SOCKSServer{Token: r.Token, Dialer: dialer}).Serve(ctx, listener)
 		proxies = append(proxies, map[string]any{"name": name, "type": "socks5", "server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port, "username": "goconnect", "password": r.Token, "udp": true})
 	}
@@ -746,6 +765,30 @@ func TestLiveManagedDNSAddressPolicyUDPCompanyDestinationFailClosed(t *testing.T
 			}
 			if !publicSeen {
 				t.Fatal("initial public UDP control did not reach its exit", err)
+			}
+		})
+	}
+}
+
+func TestLiveSharedUDPExit(t *testing.T) {
+	for _, mode := range []string{modeWhitelist, modeGlobal} {
+		t.Run(mode, func(t *testing.T) {
+			r := routeRequest{DirectDomains: []domainRule{{Domain: "198.51.100.0/24"}}}
+			f := newAddressPolicyCore(t, mode, r, nil, "203.0.113.42", "203.0.113.42")
+			const reply = "GoConnect:policy-datagram"
+			initial := f.primary.accepted.Load()
+			for i := int32(1); i <= 2; i++ {
+				body, err := f.requestUDP(t, f.listed, "203.0.113.1", "203.0.113.2")
+				if err != nil || body != reply+"|"+reply {
+					t.Fatal("primary UDP replies", body, err)
+				}
+				if got := f.primary.accepted.Load() - initial; got != i {
+					t.Fatalf("after %d independent sockets got %d upstream associations", i, got)
+				}
+			}
+			body, err := f.requestUDP(t, f.listed, "203.0.113.1", "198.51.100.8")
+			if err != nil || body != reply+"|OriginalNetwork:policy-datagram" {
+				t.Fatal("direct exit shared with the primary", body, err)
 			}
 		})
 	}
