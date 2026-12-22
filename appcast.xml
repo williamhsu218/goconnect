@@ -6,16 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/williamhsu218/goconnect/releases</link>
     <description>GoConnect signed updates</description>
     <item>
-      <title>GoConnect 2.2.9</title>
-      <pubDate>Mon, 14 Dec 2026 01:58:52 +0000</pubDate>
-      <sparkle:version>94</sparkle:version>
-      <sparkle:shortVersionString>2.2.9</sparkle:shortVersionString>
+      <title>GoConnect 2.2.10</title>
+      <pubDate>Tue, 22 Dec 2026 16:09:04 +0000</pubDate>
+      <sparkle:version>95</sparkle:version>
+      <sparkle:shortVersionString>2.2.10</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description>公司网段和域名只需配置一次。主 VPN 在线时可切换公司内网直连和公司副 VPN，并可确认本次本地直连例外。请先保存线路草稿，准备好断开 VPN 后再确认安装重启。更新后请按「诊断」提示升级网络服务。</description>
-      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.9/GoConnect-2.2.9-macos-arm64.zip" length="36646118" type="application/octet-stream" sparkle:edSignature="mf5X3VL/0/M0QX/SzkdlGa7rWd08xQQ+BOs53VlEseniMgMBChNX4n3sqyjZVECoCoLF6CCr/5vpl6DiHtQfBw=="></enclosure>
+      <description>改善 WebRTC 远程连接的 UDP 端口复用，保留直连和公司网络分流。可保持 VPN 下载，保存草稿后再确认安装重启。如诊断提示升级网络服务，请按提示完成。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.10/GoConnect-2.2.10-macos-arm64.zip" length="36651725" type="application/octet-stream" sparkle:edSignature="b5cy0nWMYzB7COtmyIA5eJk9fIE4fBUUUFWIMCY8f7VombLzYDsf9skg2GtERE/Zg00d61Ll54Ew0Gb9prQeDQ=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: aRQ4PD3LIPyDzoB3ZGYYjDZHydks6CEGKzygnix028VOdxb3EVmHcpx/HjWVWIq6EF2GEkI6JfQynmAtHK9MAA==
-length: 1477
+edSignature: sOkrjkQwq9Nszp3wnTFbaLaS7K6XQYSQwuZVJpq4pMOwBDsOwvwRDkiYJeUJlXNIP0kV1XIpMhJWHJfvp+NQAA==
+length: 1413
 -->
