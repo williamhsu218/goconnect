@@ -23,6 +23,24 @@ final class ConnectionLifecycleTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
         return runtime
     }
+    // macOS can take seconds to start a newly written executable for the first
+    // time. Validate the synthetic script in setup, before measuring lifecycle
+    // deadlines. Its public-IP branch cannot start or count a VPN session.
+    private func verifyFixtureStartup(_ runtime: URL) throws {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = runtime.appendingPathComponent("bin/GoConnectTransport")
+        process.arguments = ["public-ip"]
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let data = try XCTUnwrap(try output.fileHandleForReading.readToEnd())
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"event":"public_ip"}"# + "\n")
+    }
+
     private func waitUntil(_ predicate: () -> Bool) async throws {
         for _ in 0..<200 {
             if predicate() { return }
@@ -40,6 +58,8 @@ final class ConnectionLifecycleTests: XCTestCase {
         while IFS= read -r ignored; do :; done
         """
         )
+        try verifyFixtureStartup(runtime)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
         let diagnostics = FaultDiagnostics(directory: root.appendingPathComponent("logs"))
         let transport = TransportClient(runtimeURL: runtime, diagnostics: diagnostics)
         let store = AppStore(dataDirectory: root.appendingPathComponent("data"), diagnostics: diagnostics, refreshRuntime: false, transportClient: transport)
@@ -303,6 +323,7 @@ final class ConnectionLifecycleTests: XCTestCase {
         _ = NSApplication.shared
         let root = try directory()
         let runtime = try runtime(in: root, script: "cat >/dev/null\nexec /bin/sleep 0.35\n")
+        try verifyFixtureStartup(runtime)
         let diagnostics = FaultDiagnostics(directory: root.appendingPathComponent("logs"))
         let transport = TransportClient(runtimeURL: runtime, diagnostics: diagnostics)
         let service = NetworkServiceClient(statusReader: { _ in .init(state: "ready", cleanIdle: true) })
