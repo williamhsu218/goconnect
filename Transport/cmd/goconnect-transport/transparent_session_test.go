@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -184,7 +185,7 @@ func TestDNSHealthRetryRequiresContinuousOwnership(t *testing.T) {
 
 func TestTransparentProductionLifecycleFaults(t *testing.T) {
 	for _, outcome := range []string{
-		"disconnect", "secondary-interface-still-up", "lease-revoked", "cancel-during-route", "lease-revoked-during-route",
+		"disconnect", "bound-node", "bound-node-existing-pin", "secondary-interface-still-up", "lease-revoked", "cancel-during-route", "lease-revoked-during-route",
 		"network-changed-before-ready", "network-changed-after-ready", "network-lost-after-ready", "network-changed-cleanup-failed", "ipv6-next-hop-changed",
 		"capture-missing", "borrowed-direct-missing", "core-exit", "core-health-failed", "intermittent-health", "startup-timeout",
 		"core-start-failed", "config-write-failed", "cleanup-no-effect", "cleanup-query-timeout", "directory-remove-failed", "core-stop-failed", "panic-after-ready",
@@ -349,7 +350,7 @@ func TestTransparentProductionLifecycleFaults(t *testing.T) {
 				polls++
 				c.write("ready")
 				if polls > 1 {
-					if outcome == "secondary-interface-still-up" {
+					if outcome == "secondary-interface-still-up" || strings.HasPrefix(outcome, "bound-node") {
 						cancel()
 					}
 					if outcome == "dns-owner-repaired" && dnsInstalls >= 2 {
@@ -386,6 +387,35 @@ func TestTransparentProductionLifecycleFaults(t *testing.T) {
 				return nil
 			}
 			connection := transparentConnection{control: control, port: 19091, original: originalNetwork{Interface: "en0", Gateway: "192.168.1.1"}, outer: originalNetwork{Interface: "en0", Gateway: "fe80::1%en0"}, device: "utun100", statePath: path, state: &state, exitLog: log, ops: ops}
+			if strings.HasPrefix(outcome, "bound-node") {
+				control.request.Gateway = "203.0.113.13"
+				control.request.BoundGateway = &boundGatewayState{Interface: "en0", Port: 12345}
+				connection.outer = connection.original
+				inherited := outcome == "bound-node-existing-pin"
+				pin := transparentRoute{Prefix: "203.0.113.13/32", Gateway: connection.original.Gateway, Interface: "en0"}
+				if inherited {
+					network.routes[lifecycleRouteKey(pin)] = pin
+				}
+				connection.ops.command = func(name string, args ...string) ([]byte, error) {
+					if name == "/sbin/route" && slices.Contains(args, control.request.Gateway) {
+						if args[1] != "get" {
+							t.Fatalf("touched host route: %v", args)
+						}
+						if slices.Contains(args, "-ifscope") {
+							return []byte("gateway: 192.168.1.1\ninterface: en0\n"), nil
+						}
+						if _, ok := network.routes[lifecycleRouteKey(transparentRoute{Prefix: "0.0.0.0/1", Interface: "utun100"})]; ok && !inherited {
+							return []byte("interface: utun100\n"), nil
+						}
+					}
+					return network.command(name, args...)
+				}
+				defer func() {
+					if _, ok := network.routes[lifecycleRouteKey(pin)]; ok != inherited || polls < 2 {
+						t.Errorf("host route ownership or health failed, polls %d", polls)
+					}
+				}()
+			}
 			var recovered any
 			var terminalError error
 			result := func() (result error) {

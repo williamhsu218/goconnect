@@ -1,6 +1,13 @@
 import Foundation
 
+/// Reported by the local transport only after it has scoped the outer socket.
+public struct BoundGateway: Codable, Sendable, Equatable {
+    public let interface: String
+    public let port: UInt16
+}
+
 public struct RouteSession: Codable {
+    public var boundGateway: BoundGateway?
     public var company: CompanyReservation?
     public var transparentRouting = true
     public var remoteNetworks: [String] = []

@@ -139,6 +139,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 	device, statePath, runtime := connection.device, connection.statePath, connection.runtime
 	state, local, ts, exitLog, ops := connection.state, connection.local, connection.tails, connection.exitLog, connection.ops
 	r := c.request
+	scoped := r.usesBoundGateway()
 	port := connection.port
 	dir := filepath.Dir(statePath)
 	var e error
@@ -392,7 +393,19 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 						exitLog.capture("gateway_changed", nil, diagnosticDetails{ExpectedInterface: original.Interface, ActualInterface: actual})
 						return errors.New("VPN 服务器未使用原网络，请先结束冲突的 VPN")
 					}
-					if e = pinTransparentGatewayWith(statePath, state, r.Gateway, outerOriginal, routeCommand); e != nil {
+					if scoped {
+						if r.BoundGateway.Interface != original.Interface || outerOriginal != original {
+							exitLog.capture("network_changed", nil, diagnosticDetails{ExpectedInterface: r.BoundGateway.Interface, ActualInterface: original.Interface})
+							return errPhysicalNetworkChanged
+						}
+						// Respect existing host routes owned by the user. They must
+						// remain present and must never enter our recovery journal.
+						table, err := routeCommand("/usr/sbin/netstat", "-rn", "-f", "inet")
+						if err != nil {
+							return exitLog.fail("gateway_query_failed", err)
+						}
+						scoped = !staticGatewayInTable(table, r.Gateway, original)
+					} else if e = pinTransparentGatewayWith(statePath, state, r.Gateway, outerOriginal, routeCommand); e != nil {
 						return e
 					}
 				} else {
@@ -424,7 +437,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 					outer = "203.0.113.5"
 				}
 				exitLog.stage = "health_gateway"
-				if ok, e := transparentGatewayReadyWith(outer, outerOriginal, routeCommand); !ok {
+				if ok, _, e := inspectSessionGateway(outer, outerOriginal, device, scoped, routeCommand); !ok {
 					if e != nil {
 						return exitLog.fail("gateway_query_failed", e)
 					}
@@ -513,7 +526,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 						return exitLog.fail("network_query_failed", fmt.Errorf("原网络检查失败: %w", networkErr))
 					}
 					exitLog.stage = "health_gateway"
-					ok, changed, e := inspectTransparentGateway(r.Gateway, outerOriginal, routeCommand)
+					ok, changed, e := inspectSessionGateway(r.Gateway, outerOriginal, device, scoped, routeCommand)
 					if e != nil {
 						if deferTimeout(e, diagnosticDetails{}) {
 							continue

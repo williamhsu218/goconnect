@@ -201,6 +201,14 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 	for _, l := range local {
 		addScope(l.Prefix, l.Interface)
 	}
+	if r.usesBoundGateway() {
+		// Keep carrier and low service ports on the original path even if an
+		// unscoped socket slips into the TUN. Peer UDP still honors app policy.
+		host := "(IP-CIDR," + r.Gateway + "/32,no-resolve)"
+		for _, match := range []string{"NETWORK,TCP", "DST-PORT,1-1023", fmt.Sprintf("DST-PORT,%d", r.BoundGateway.Port)} {
+			rules = append(rules, "AND,("+host+",("+match+")),OriginalNetwork")
+		}
+	}
 	for _, rule := range directDomainRules(r.DirectDomains) {
 		rules = append(rules, strings.ReplaceAll(rule, ",DIRECT", ",OriginalNetwork"))
 	}

@@ -28,6 +28,7 @@ type domainRule struct {
 }
 
 type routeRequest struct {
+	BoundGateway       *boundGatewayState  `json:"boundGateway,omitempty"`
 	Company            *companyReservation `json:"company,omitempty"`
 	TransparentRouting bool                `json:"transparentRouting,omitempty"`
 	CompanyShared      bool                `json:"companyShared,omitempty"`
@@ -56,6 +57,10 @@ type routeRequest struct {
 }
 
 func (r routeRequest) validate() error {
+	if b := r.BoundGateway; b != nil && (!r.LiveRouting || !r.TransparentRouting || r.ProbeOnly || r.CompanyShared ||
+		!publicNodeIPv4(r.Gateway) || b.Port == 0 || !physicalInterface.MatchString(b.Interface)) {
+		return errors.New("invalid scoped node gateway")
+	}
 	if len(r.DirectAppPaths) > 256 || (len(r.DirectAppPaths) > 0 && (!r.TransparentRouting || r.mode() != modeWhitelist || r.CompanyShared)) {
 		return errors.New("invalid direct application scope")
 	}

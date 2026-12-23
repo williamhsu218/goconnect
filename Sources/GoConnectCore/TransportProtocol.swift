@@ -12,6 +12,7 @@ public struct TransportEvent: Decodable, Sendable {
     public var remoteNetworks: [String]?
     public var remoteExcluded: [String]?
     public var gateway: String?
+    public var boundGateway: BoundGateway?
     public var received: UInt64?
     public var sent: UInt64?
     public var publicIP: String?

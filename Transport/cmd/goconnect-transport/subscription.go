@@ -350,6 +350,10 @@ func subscriptionSession(parent context.Context) (err error) {
 	if e != nil {
 		return e
 	}
+	var bound *boundGatewayState
+	if r.TestInterface == "" {
+		bound = bindSubscriptionGateway(proxy, gateway, primaryPhysicalNetwork)
+	}
 	proxy["server"] = gateway
 	proxy["name"] = "Selected"
 	if ws, ok := proxy["ws-opts"].(map[string]any); ok {
@@ -436,7 +440,7 @@ func subscriptionSession(parent context.Context) (err error) {
 		cancel()
 		return errors.New("core not ready")
 	}
-	emit(map[string]any{"event": "ready", "port": port, "gateway": gateway, "addresses": []string{}})
+	emit(map[string]any{"event": "ready", "port": port, "gateway": gateway, "addresses": []string{}, "boundGateway": bound})
 	stopMetrics := monitorNodeTotals(ctx, controllerPort, r.Token, emit)
 	defer stopMetrics()
 	select {

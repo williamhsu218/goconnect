@@ -467,6 +467,10 @@ func TestLiveManagedDNSAddressResolverCacheIsolationAndFailure(t *testing.T) {
 }
 
 func (f *addressPolicyCore) requestUDP(t *testing.T, port uint16, address string, secondAddress ...string) (string, error) {
+	return f.requestUDPPorts(t, port, address, 8080, 8080, secondAddress...)
+}
+
+func (f *addressPolicyCore) requestUDPPorts(t *testing.T, port uint16, address string, dst, next uint16, secondAddress ...string) (string, error) {
 	t.Helper()
 	control, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
 	if err != nil {
@@ -508,7 +512,7 @@ func (f *addressPolicyCore) requestUDP(t *testing.T, port uint16, address string
 	ip := netip.MustParseAddr(address)
 	frame := []byte{0, 0, 0, 1}
 	frame = append(frame, ip.AsSlice()...)
-	frame = binary.BigEndian.AppendUint16(frame, 8080)
+	frame = binary.BigEndian.AppendUint16(frame, dst)
 	frame = append(frame, []byte("policy-datagram")...)
 	buf := make([]byte, 4096)
 	var body, firstBody string
@@ -516,6 +520,7 @@ func (f *addressPolicyCore) requestUDP(t *testing.T, port uint16, address string
 	for i := 0; i < 8; i++ {
 		if i == 4 && len(secondAddress) != 0 {
 			copy(frame[4:8], netip.MustParseAddr(secondAddress[0]).AsSlice())
+			binary.BigEndian.PutUint16(frame[8:10], next)
 			firstBody, body = body, ""
 		}
 		if _, err = packet.Write(frame); err != nil {

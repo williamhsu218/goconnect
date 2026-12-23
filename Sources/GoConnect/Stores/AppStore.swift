@@ -805,7 +805,8 @@ final class AppStore {
                         gateway: gateway, runtime: transport.runtimeURL, mode: configuration.routingMode,
                         directDomains: configuration.effectiveDirectDomains,
                         remoteNetworks: usesCompanyRoutes ? configuration.activeConnection.remoteNetworks : [],
-                        company: companyReservation, directApps: configuration.excludedApplications)
+                        company: companyReservation, directApps: configuration.excludedApplications,
+                        boundGateway: configuration.activeConnection.subscription == nil ? nil : event.boundGateway)
                 }
                 catch { show(error.localizedDescription, error: true); stopFailed = true; stopAll() }
             }

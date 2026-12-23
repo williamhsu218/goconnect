@@ -42,7 +42,7 @@ final class RouteClient {
     }
 
     @discardableResult
-    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = []) throws -> CompanyReservation? {
+    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = [], boundGateway: BoundGateway? = nil) throws -> CompanyReservation? {
         let paths = try ApplicationRoutingSupport.routingPaths(for: apps)
         let directPaths: [String]
         if mode == .whitelist {
@@ -59,6 +59,7 @@ final class RouteClient {
             var session = RouteSession(ownerPID: ProcessInfo.processInfo.processIdentifier, controlDirectory: dir.path,
                                        token: token, socksPort: port, appPaths: paths, gateway: gateway, routingMode: mode, directDomains: directDomains)
             session.company = company
+            session.boundGateway = boundGateway
             session.directAppPaths = directPaths
             session.remoteNetworks = try RemoteNetwork.validated(remoteNetworks)
             session.remoteExcluded = try RemoteNetwork.validated(remoteExcluded)
