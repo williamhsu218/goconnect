@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>GoConnect updates</title>
+    <link>https://github.com/williamhsu218/goconnect/releases</link>
+    <description>GoConnect signed updates</description>
+    <item>
+      <title>GoConnect 2.2.12</title>
+      <pubDate>Thu, 24 Dec 2026 07:15:23 +0000</pubDate>
+      <sparkle:version>97</sparkle:version>
+      <sparkle:shortVersionString>2.2.12</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description>支持连接时编辑分流、共享直连规则和仅本机代理，可按需开启直连应用 DNS 和备用节点。请备份配置，保存草稿后再确认安装。安装会断开 VPN，重启后请按诊断提示升级网络服务。本版未进行已安装新版的系统接管和实网切换验收。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.12/GoConnect-2.2.12-macos-arm64.zip" length="37091639" type="application/octet-stream" sparkle:edSignature="kINdwv2OA5c9GsVgvNAiV/dfm+TUyLKIKrK/fBkG8Ohdd+zcZKlNe9BFN1xmPrwujopOIlQFyeXDb2gwgeFPCg=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: hX50xGBtFx7pq1swmSZQLFtcuPPzFVv/qJ97ZoDXFZs6kDbezN92OVmrPHJYtFeScjSCN2z0j32KHNHOvsTYAQ==
+length: 1518
+-->
