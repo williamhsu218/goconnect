@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import GoConnectCore
 
 @MainActor
@@ -37,15 +38,27 @@ final class TransportClient {
                               companySocket: socket, companyProxyPort: proxyPort, companyProxyToken: proxyToken)
         try start(command: "session", message: JSONEncoder().encode(request) + Data([10]))
     }
-    func start(node: SubscriptionNode, token: String) throws {
-        struct Request: Encodable { let node: SubscriptionNode; let token: String }
-        try start(command: "subscription-session", message: JSONEncoder().encode(Request(node: node, token: token)) + Data([10]))
+    func start(node: SubscriptionNode, token: String, localProxyOnly: Bool = false) throws {
+        struct Request: Encodable { let node: SubscriptionNode; let token: String; let localProxyOnly: Bool }
+        let request = Request(node: node, token: token, localProxyOnly: localProxyOnly)
+        try start(command: "subscription-session", message: JSONEncoder().encode(request) + Data([10]))
     }
-    func startProxy(port: UInt16, token: String, rules: [DomainRule]) throws {
-        struct Request: Encodable { let port: UInt16; let token: String; let directDomains: [DomainRule] }
-        try start(command: "proxy-front", message: JSONEncoder().encode(Request(port: port, token: token, directDomains: rules)) + Data([10]))
+    func startProxy(port: UInt16, token: String, password: String, rules: [DomainRule], ruleSet: RuleSetSnapshot? = nil,
+                    company: LocalProxyCompanyScope? = nil) throws {
+        struct Request: Encodable {
+            let port: UInt16
+            let token, password: String
+            let directDomains: [DomainRule]
+            let ruleSet: RuleSetManifest?
+            let company: LocalProxyCompanyScope?
+        }
+        let request = Request(port: port, token: token, password: password,
+                              directDomains: try DomainRule.validated(rules), ruleSet: ruleSet?.manifest, company: company)
+        let message = try JSONEncoder().encode(request)
+        guard message.count <= RouteSession.maximumBytes else { throw ConfigurationError.domainRulesTooLarge }
+        try start(command: "proxy-front", message: message + Data([10]), payload: ruleSet?.data)
     }
-    private func start(command: String, message: Data) throws {
+    private func start(command: String, message: Data, payload: Data? = nil) throws {
         guard process == nil else { throw CocoaError(.executableLoad) }
         stopping = false; generation = UUID(); let run = generation
         let p = Process(), stdin = Pipe(), stdout = Pipe()
@@ -54,10 +67,19 @@ final class TransportClient {
         p.standardInput = stdin; p.standardOutput = stdout; p.standardError = FileHandle.nullDevice
         // No user shell, no credentials in argv, no inherited DYLD/Go environment.
         p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
+        let writer = stdin.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw CocoaError(.fileWriteUnknown) }
         try p.run(); diagnostics.record(.transportStarted, value: Int(p.processIdentifier))
         diagnostics.record(.transportKind, value: command == "session" ? 1 : command == "subscription-session" ? 2 : 3)
-        process = p; input = stdin.fileHandleForWriting
-        input?.write(message)
+        process = p; input = writer
+        // A complete rule set is larger than a pipe buffer. Keep the reader
+        // and the user's Stop action responsive while sending the snapshot.
+        Task.detached {
+            do {
+                try writer.write(contentsOf: message)
+                if let payload { try writer.write(contentsOf: payload) }
+            } catch { try? writer.close() }
+        }
         let handle = stdout.fileHandleForReading
         let diagnostics = diagnostics
         readerTask = Task.detached { [weak self] in

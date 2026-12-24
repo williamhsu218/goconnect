@@ -20,6 +20,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Matches DomainRule.maximumCount. The separate 64 KiB session limit still applies.
+const maxDirectRules = 512
+
 // Each route is a short-lived worker of the locally authorized network service.
 // The GUI supplies data, not a shell command or arbitrary Mihomo configuration.
 type domainRule struct {
@@ -42,21 +45,32 @@ type routeRequest struct {
 	systemLAN        []localNetworkRoute
 	systemDNS        []netip.Addr
 	managedDNS       *managedDNSPlan
-	originalIPv4Only bool         // Derived from the physical egress routes, never from session JSON.
-	LiveRouting      bool         `json:"liveRouting,omitempty"`
-	DirectDomains    []domainRule `json:"directDomains,omitempty"`
-	OwnerPID         int          `json:"ownerPID"`
-	ControlDirectory string       `json:"controlDirectory"`
-	Token            string       `json:"token"`
-	SOCKSPort        uint16       `json:"socksPort"`
-	AppPaths         []string     `json:"appPaths"`
-	DirectAppPaths   []string     `json:"directAppPaths,omitempty"`
-	Gateway          string       `json:"gateway"`
-	ProbeOnly        bool         `json:"probeOnly,omitempty"`
-	RoutingMode      string       `json:"routingMode,omitempty"`
+	ruleSet          *directRuleSet
+	RuleSet          *ruleSetManifest `json:"ruleSet,omitempty"`
+	fakeIPPool       netip.Prefix     // Selected after the trusted interface and routing table snapshot.
+	originalIPv4Only bool             // Derived from the physical egress routes, never from session JSON.
+	LiveRouting      bool             `json:"liveRouting,omitempty"`
+	DirectDomains    []domainRule     `json:"directDomains,omitempty"`
+	OwnerPID         int              `json:"ownerPID"`
+	ControlDirectory string           `json:"controlDirectory"`
+	Token            string           `json:"token"`
+	SOCKSPort        uint16           `json:"socksPort"`
+	AppPaths         []string         `json:"appPaths"`
+	DirectAppPaths   []string         `json:"directAppPaths,omitempty"`
+	DirectAppDNS     bool             `json:"directAppDNS,omitempty"`
+	Gateway          string           `json:"gateway"`
+	ProbeOnly        bool             `json:"probeOnly,omitempty"`
+	RoutingMode      string           `json:"routingMode,omitempty"`
 }
 
 func (r routeRequest) validate() error {
+	if r.RuleSet != nil && (!r.RuleSet.valid() || !r.TransparentRouting || !r.LiveRouting || r.CompanyShared || r.ProbeOnly) {
+		return errInvalidRuleSet
+	}
+	if r.DirectAppDNS && (!r.TransparentRouting || !r.LiveRouting || r.mode() != modeGlobal ||
+		r.ProbeOnly || r.CompanyShared || len(r.AppPaths) == 0) {
+		return errors.New("invalid per-app DNS scope")
+	}
 	if b := r.BoundGateway; b != nil && (!r.LiveRouting || !r.TransparentRouting || r.ProbeOnly || r.CompanyShared ||
 		!publicNodeIPv4(r.Gateway) || b.Port == 0 || !physicalInterface.MatchString(b.Interface)) {
 		return errors.New("invalid scoped node gateway")
@@ -105,7 +119,7 @@ func (r routeRequest) validate() error {
 			return errors.New("invalid remote network")
 		}
 	}
-	if len(r.DirectDomains) > 256 {
+	if len(r.DirectDomains) > maxDirectRules {
 		return errors.New("too many domain rules")
 	}
 	for _, rule := range r.DirectDomains {
@@ -142,6 +156,13 @@ func pathRule(path string) string {
 	return "PROCESS-PATH-REGEX," + appBundleContentsPathPattern(path) + ",GoConnect"
 }
 
+// Only the authenticated in-app hop is IPv4-only. The inner SOCKS
+// datagrams still support IPv4 and IPv6 destinations.
+func localSOCKSProxy(port uint16, token string) map[string]any {
+	return map[string]any{"name": "GoConnect", "type": "socks5", "server": "127.0.0.1", "port": port,
+		"username": "goconnect", "password": token, "udp": true, "goconnect-loopback-udp": true}
+}
+
 func makeConfig(r routeRequest, runtime, device string, port uint16) map[string]any {
 	if r.LiveRouting {
 		return makeLiveConfig(r, device, port)
@@ -171,7 +192,7 @@ func makeConfig(r routeRequest, runtime, device string, port uint16) map[string]
 			"auto-route": false, "auto-detect-interface": false, "dns-hijack": []string{},
 			"inet6-address": []string{},
 		},
-		"proxies": []map[string]any{{"name": "GoConnect", "type": "socks5", "server": "127.0.0.1", "port": r.SOCKSPort, "username": "goconnect", "password": r.Token, "udp": true}},
+		"proxies": []map[string]any{localSOCKSProxy(r.SOCKSPort, r.Token)},
 		"rules":   rules,
 	}
 	if len(r.DirectDomains) > 0 {
@@ -230,6 +251,10 @@ type controlFiles struct {
 
 // Open relative to an already-open directory and never follow user-supplied symlinks.
 func readOwned(dir *os.File, name string, uid uint32) ([]byte, os.FileInfo, error) {
+	return readOwnedBounded(dir, name, uid, 65536)
+}
+
+func readOwnedBounded(dir *os.File, name string, uid uint32, limit int64) ([]byte, os.FileInfo, error) {
 	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
@@ -241,10 +266,13 @@ func readOwned(dir *os.File, name string, uid uint32) ([]byte, os.FileInfo, erro
 		return nil, nil, err
 	}
 	raw := st.Sys().(*syscall.Stat_t)
-	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 || raw.Uid != uid || raw.Nlink != 1 || st.Size() > 65536 {
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 || raw.Uid != uid || raw.Nlink != 1 || st.Size() > limit {
 		return nil, nil, errors.New("unsafe control file")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 65537))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, nil, errors.New("oversized control file")
+	}
 	return data, st, err
 }
 

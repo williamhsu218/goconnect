@@ -4,7 +4,8 @@ extension AppStore {
     var menuBarControlPolicy: MenuBarControlPolicy {
         MenuBarControlPolicy(state: connectionControlState, busy: busy,
                              configurationReadable: configurationReadable,
-                             editingProfile: profileDraft != nil, testingNodes: nodeLatency.isRunning)
+                             editingProfile: profileDraft != nil || routingDraft != nil || ruleSetEditorOpen || ruleSetWorking, testingNodes: nodeLatency.isRunning || checkingBackup,
+                             localProxy: localProxyOnly)
     }
 
     var connectionControlState: VPNControlState {
@@ -15,6 +16,11 @@ extension AppStore {
     }
     var connectionDisplayTitle: String {
         let state = connectionControlState
+        if localProxyOnly {
+            if state == .connected { return "本机代理已开启" }
+            if state == .off { return "本机代理未开启" }
+            if state == .connecting { return "正在开启本机代理" }
+        }
         return state == .connected ? pathHealth?.warningTitle ?? state.title : state.title
     }
 

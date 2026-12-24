@@ -31,12 +31,53 @@ final class DirectRuleFileTests: XCTestCase {
         XCTAssertThrowsError(try DirectRuleFile.parse(Data([0xff, 0xfe])))
         XCTAssertThrowsError(try parse("# only comment\n"))
         XCTAssertThrowsError(try DirectRuleFile.parse(Data(repeating: 32, count: DirectRuleFile.maximumBytes + 1)))
-        let full = (0..<256).map { "host\($0).example.com" }.joined(separator: "\n")
+        let full = (0..<512).map { "host\($0).example.com" }.joined(separator: "\n")
         let rules = try parse(full)
-        XCTAssertEqual(rules.count, 256)
+        XCTAssertEqual(rules.count, 512)
+        XCTAssertEqual(try parse(DirectRuleFile.export(rules)), rules)
         XCTAssertThrowsError(try parse(full + "\nanother.example.com"))
         XCTAssertEqual(try DirectRuleImport(imported: rules, existing: rules).additions.count, 0)
         XCTAssertThrowsError(try DirectRuleImport(imported: parse("another.example.com"), existing: rules))
+    }
+
+    func testCopyOnlyUsesSavedAddressesAndRejectsStalePreviews() throws {
+        var config = Configuration()
+        let target = config.activeProfileID
+        config.profile.name = "工作"
+        config.directDomains = [try DomainRule("exact.example", includeSubdomains: false)]
+        var other = SavedConnection()
+        other.profile.name = "工作"
+        other.directDomains = [try DomainRule("exact.example"), try DomainRule("new.example"), try DomainRule("10.0.0.1")]
+        config.connections += [other, SavedConnection()]
+        let sources = DirectRuleSource.available(in: config, excluding: target)
+        XCTAssertEqual(sources.map(\.id), [other.id])
+        let source = try XCTUnwrap(sources.first)
+        XCTAssertEqual(source.name, "工作（线路 2）")
+        let preview = try DirectRuleImport(copying: source, existing: config.directDomains)
+        XCTAssertEqual(preview.existingCount, 1)
+        XCTAssertEqual(preview.conflictCount, 1)
+        let merged = try preview.confirmedRules(current: config.directDomains, sources: sources)
+        XCTAssertEqual(merged, config.directDomains + Array(other.directDomains.dropFirst()))
+        XCTAssertFalse(merged[0].includeSubdomains)
+        XCTAssertThrowsError(try preview.confirmedRules(current: [], sources: sources))
+        XCTAssertThrowsError(try preview.confirmedRules(current: config.directDomains, sources: []))
+        config.connections[1].directDomains.removeLast()
+        XCTAssertThrowsError(try preview.confirmedRules(current: config.directDomains,
+                                                        sources: DirectRuleSource.available(in: config, excluding: target)))
+        XCTAssertEqual(config.directDomains.count, 1)
+    }
+
+    func testOversizedAndInvalidSavedRulesCannotBeCopied() throws {
+        let label = String(repeating: "a", count: 60)
+        let rules = try (0..<300).map { try DomainRule("h\($0).\(label).\(label).\(label).\(label)") }
+        XCTAssertThrowsError(try DomainRule.validated(rules)) { error in
+            guard case ConfigurationError.domainRulesTooLarge = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertThrowsError(try DirectRuleImport(imported: Array(rules.prefix(150)), existing: Array(rules.suffix(150))))
+        var damaged = try DomainRule("ok.example")
+        damaged.domain = "ok.example,DIRECT\nDOMAIN,other.example"
+        XCTAssertThrowsError(try DirectRuleImport(imported: [damaged], existing: []))
+        XCTAssertThrowsError(try DomainRule("123456789012345678901234567890.123"))
     }
 
     func testMergePreservesExistingScopeAndDraftIsolation() throws {

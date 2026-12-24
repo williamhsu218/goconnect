@@ -43,7 +43,7 @@ func managedTunEnvironment() []string {
 
 func defaultTransparentRuntime() transparentRuntime {
 	return transparentRuntime{
-		command: systemCommand, network: primaryPhysicalNetwork, readiness: coreReadiness, stopCore: stopChild, now: time.Now,
+		command: systemCommand, network: primaryPhysicalNetwork, readiness: transparentCoreReadiness, stopCore: stopChild, now: time.Now,
 		removeDirectory: os.RemoveAll,
 		installDNS:      installManagedDNS,
 		checkDNS:        managedDNSReady,

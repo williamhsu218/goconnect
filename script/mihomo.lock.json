@@ -1,10 +1,10 @@
 {
   "version": "1.19.34",
-  "buildVersion": "v1.19.34-goconnect3",
+  "buildVersion": "v1.19.34-goconnect4",
   "url": "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/refs/tags/v1.19.34",
   "sha256": "e3284a44f1052f1c454c90d418faa244516c2470bf232b455ea18fc4f5fa6028",
   "patch": "patches/mihomo-1.19.34-goconnect.patch",
-  "patchSHA256": "011652fc82a94b60d85fd46e7a71235ae7699b2e4bb0119fff59007da78bcfe1",
+  "patchSHA256": "2557110d1301b017b7f3913ee90576c6f7054f6a15a37c5cc7837b7d60f53ae3",
   "tags": [
     "with_gvisor"
   ]

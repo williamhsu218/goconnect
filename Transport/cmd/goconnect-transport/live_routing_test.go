@@ -73,33 +73,6 @@ func (d liveLoopbackDialer) DialContext(ctx context.Context, network, address st
 	return (&net.Dialer{}).DialContext(ctx, network, d.address)
 }
 
-func liveUDPRelay(socks string) (net.Conn, net.Conn, error) {
-	control, err := net.DialTimeout("tcp", socks, time.Second)
-	if err != nil {
-		return nil, nil, err
-	}
-	control.SetDeadline(time.Now().Add(2 * time.Second))
-	fail := func(err error) (net.Conn, net.Conn, error) { control.Close(); return nil, nil, err }
-	control.Write([]byte{5, 1, 0})
-	reply := make([]byte, 2)
-	if _, err = io.ReadFull(control, reply); err != nil {
-		return fail(err)
-	}
-	control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
-	reply = make([]byte, 10)
-	if _, err = io.ReadFull(control, reply); err != nil {
-		return fail(err)
-	}
-	if reply[1] != 0 || reply[3] != 1 {
-		return fail(fmt.Errorf("unexpected UDP relay"))
-	}
-	relay, err := net.Dial("udp", net.JoinHostPort(net.IP(reply[4:8]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(reply[8:])))))
-	if err != nil {
-		return fail(err)
-	}
-	control.SetDeadline(time.Time{})
-	return control, relay, nil
-}
 func liveUDPMarker(t *testing.T, marker string) net.PacketConn {
 	t.Helper()
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -334,21 +307,7 @@ func TestLiveCoreUpdatesAppsWithoutRestartingProcesses(t *testing.T) {
 			if err = writeLiveRules(dir, paths); err != nil {
 				t.Fatal(err)
 			}
-			data, _ := json.Marshal(config)
-			os.WriteFile(filepath.Join(dir, "config.json"), data, 0600)
-			core := exec.Command(filepath.Join(runtime, "bin/mihomo"), "-d", dir, "-f", filepath.Join(dir, "config.json"))
-			log, err := os.Create(filepath.Join(dir, "core.log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer log.Close()
-			core.Stdout = log
-			core.Stderr = log
-			if err = core.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() { core.Process.Kill(); core.Wait() }()
-			api := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+			api := startLiveProcessCore(t, runtime, dir, config)
 			defer api.CloseIdleConnections()
 			ready := false
 			for i := 0; i < 60; i++ {
@@ -380,8 +339,8 @@ func TestLiveCoreUpdatesAppsWithoutRestartingProcesses(t *testing.T) {
 			}
 			if capability.PID != a.command.Process.Pid || capability.Body != first || capability.Error != "" {
 				contents, _ := os.ReadFile(filepath.Join(dir, "core.log"))
-				if strings.Contains(string(contents), "find process error") {
-					t.Skip("当前用户态 Mihomo 无法读取进程路径；精确路径需由显式 root TUN 验收覆盖")
+				if os.Getenv("GOCONNECT_TEST_LIVE_FD") == "" && strings.Contains(string(contents), "find process error") {
+					t.Skip("普通权限未识别进程路径，请使用授权的独立核心复测")
 				}
 				t.Fatalf("PID/routing mismatch: %+v want %s", capability, first)
 			}
@@ -397,17 +356,25 @@ func TestLiveCoreUpdatesAppsWithoutRestartingProcesses(t *testing.T) {
 			}
 			defer handle.Close()
 			c := &controlFiles{directory: handle, uid: uint32(os.Getuid()), request: request}
-			update := func(seq int, paths []string) {
+			update := func(seq uint64, paths []string) {
 				data, _ := json.Marshal(map[string]any{"sequence": seq, "action": "updateApps", "appPaths": paths})
-				os.WriteFile(filepath.Join(dir, "command.json"), data, 0600)
+				if err := os.WriteFile(filepath.Join(dir, "command.json"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
 				if err := c.handleLiveCommand(ctx, api, controlPort, dir); err != nil {
 					t.Fatal(err)
+				}
+				if c.snapshot.CommandResult == nil || c.snapshot.CommandResult.Sequence != seq {
+					t.Fatal("missing acknowledgement for application update")
 				}
 				if !c.snapshot.CommandResult.Success {
 					t.Fatal(c.snapshot.CommandResult.Message)
 				}
 			}
-			before, _ := coreSnapshot(api, controlPort, token)
+			before, err := coreSnapshot(api, controlPort, token)
+			if err != nil {
+				t.Fatal(err)
+			}
 			stableIDs := map[string]bool{}
 			for _, flow := range before.Connections {
 				if strings.Contains(flow.Metadata.ProcessPath, "/Bravo.app/") {
@@ -450,7 +417,7 @@ func TestLiveCoreUpdatesAppsWithoutRestartingProcesses(t *testing.T) {
 			b.request(t, "udp://"+directUDP.LocalAddr().String(), other)
 			service.request(t, "udp://"+directUDP.LocalAddr().String(), first)
 			a.request(t, strings.Replace(direct.URL, "127.0.0.1", "direct.test", 1), "DIRECT")
-			t.Log("same PIDs survived initial policy, removal and re-addition:", strconv.Itoa(a.command.Process.Pid), strconv.Itoa(b.command.Process.Pid))
+			t.Logf("initial=%s removed=%s restored=%s, 3 unchanged PIDs, %d unaffected connections preserved, domain override DIRECT", first, other, first, len(stableIDs))
 		})
 	}
 }

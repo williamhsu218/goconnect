@@ -15,7 +15,7 @@ brew install go openconnect
 
 当前检查环境：Apple Silicon、macOS 27、Swift 6.4、Go 1.26.6。Homebrew 的组件版本会变化；打包结果会记录实际版本和最低 macOS 要求。较老系统或 Intel 构建需要单独验证。
 
-本版使用 `script/mihomo.lock.json` 锁定 Mihomo v1.19.34 源码归档和 GoConnect 补丁的 SHA-256，由 `script/build_mihomo.py` 在临时目录编译为 `v1.19.34-goconnect2`（`with_gvisor`）。名单模式的按应用 DNS 地址重匹配依赖该补丁，打包器拒绝替换成未修复的本机/Homebrew 内核。源码、补丁、构建配方及许可证随包记录，并纳入第三方源码附件；详见 [分流修复记录](ROUTING_MODE_FIX_2026-11-10.md)。v1.0.14 tag 使用其当时的 Homebrew 内核，不包含此修复。
+当前源码使用 [组件锁文件](../script/mihomo.lock.json) 指定 Mihomo v1.19.34 上游归档和 GoConnect 补丁的 SHA-256，由 `script/build_mihomo.py` 在临时目录编译为 `v1.19.34-goconnect4`（`with_gvisor`）。按应用选择 DNS、重新匹配目标 IP、复用同一代理出口的 UDP 端口及保持隧道固定 IPv4 地址都依赖该补丁。打包器会拒绝不匹配的内核。源码、补丁、构建配方及许可证随包记录，并纳入第三方源码附件；详见 [分流修复记录](ROUTING_MODE_FIX_2026-11-10.md)。v1.0.14 tag 使用其当时的 Homebrew 内核，不包含此修复。
 
 Sparkle、Go 模块和 Mihomo 源码有版本及完整性约束，但 OpenConnect 和其动态依赖仍取自本机安装环境，尚不是完整锁定的可复现构建。相同源码重新打包不保证与正式 ZIP 逐字节一致；依赖或工具链升级后须重新执行适用检查，不能复用旧版本的验收结论。
 
@@ -86,6 +86,12 @@ rm -rf -- "$scratch"
 ```
 
 `GOCONNECT_TEST_RUNTIME` 可指向应用内的 `Contents/Resources/Runtime`，让 Go 测试使用实际打包组件。需要 root、已安装网络服务或真实 TUN 的测试默认跳过。请不要在依赖当前 VPN 工作时开启这些测试；应使用专门的测试环境。
+
+原生进程归属用 [独立复测流程](APP_CHILD_ROUTING_2026-12-24.md) 核验。普通权限可运行 `python3 -B script/verify_app_child_routing.py --same-process` 检查规则。跨进程测试需提供签名测试包的 Runtime，只有用户明确同意后才能加 `--admin-loopback` 启动临时授权核心。它只使用本机模拟端点，关闭 TUN 和控制接口。21 项出口与进程识别必须同时通过，安装后真实接管仍需单独验收。
+
+同一工具加 `--direct-app-dns` 可单独验证全局模式下的 [8 项按进程解析与出口检查](../Transport/cmd/goconnect-transport/app_dns_native_test.go)。使用与候选包匹配的签名网络组件，传入 `--runtime "$RUNTIME"`。需要跨进程授权时，在用户同意后另加 `--admin-loopback`。此项与 `--same-process` 互斥。必须同时看到 TCP 4/4、UDP 4/4 的连接归属和 8 项请求通过。详见 [隔离验收记录](P1_P2_ACCEPTANCE_2026-12-24.md)。
+
+另有 [IPv6 应用分流和运行中更新名单 4 项独立检查](LIVE_PROCESS_ROUTING_2026-12-24.md)。使用 `script/verify_live_process_routing.py` 逐项核对，普通权限下的跳过不能计入验收。仅在获得授权后通过临时核心的私有通道复测。常规构建不会请求授权或操作正式服务。
 
 云端 CI 按发布时实际已提交并启用的工作流核对，记录对应源码提交和运行结果；Swift scratch 放在 runner 临时目录。本地配置完成不代表云端检查已生效，云端源码检查也不代表通过实际 VPN、应用分流、安装或 OTA 验收。正式发布仍执行 [发布流程](RELEASING.md) 的完整门禁。
 

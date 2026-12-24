@@ -28,6 +28,16 @@ struct ApplicationsView: View {
 
     private var filter: ApplicationFilter { typeSelection.wrappedValue }
 
+    private var routingExplanation: String {
+        guard excluded else { return "按名单代理模式仅让名单中的应用与服务走所选线路。" }
+        if store.routingEditorConfiguration.routingMode == .global {
+            return store.routingEditorConfiguration.activeConnection.directAppDNS
+                ? "识别到直连 App 后，公网域名交给原网络解析。其他 App 和未识别的进程仍走代理。"
+                : "这些 App 走原网络，公网域名默认经代理解析。直连域名规则对本线路所有 App 生效。"
+        }
+        return "这些 App 和服务使用原网络，直连规则优先。"
+    }
+
     private var apps: [AllowedApplication] {
         let list = store.filteredApps(excluded: excluded)
         switch filter {
@@ -45,20 +55,27 @@ struct ApplicationsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 PageHeading(
                     title: excluded ? "直连 App / 服务" : "代理应用与服务",
-                    subtitle: "当前线路 · \(store.configuration.activeConnection.displayName)"
+                    subtitle: "\(store.routingDraft == nil ? "当前线路" : "草稿线路") · \(store.routingEditorConfiguration.activeConnection.displayName)"
                 )
-                Text(excluded ? "这些 App 和服务使用原网络，直连规则优先。" : "按名单代理模式仅让名单中的应用与服务走所选线路。")
+                Text(routingExplanation)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if excluded && store.routingEditorConfiguration.routingMode == .global {
+                DirectAppDNSOption(enabled: Binding(get: { store.routingEditorConfiguration.activeConnection.directAppDNS },
+                                                    set: store.updateDirectAppDNS))
+                    .disabled(!store.canWriteRouting)
+            }
+
+            if !store.canWriteRouting && !store.canBeginRoutingDraft {
+                Label("当前只能查看名单，待线路可编辑后再修改。", systemImage: "lock")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
-            if store.busy {
-                Label("连接期间名单为只读；断开后修改，下次连接生效。", systemImage: "lock")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !excluded && store.configuration.routingMode == .global {
+            if !excluded && store.routingEditorConfiguration.routingMode == .global {
                 Label("当前使用全局模式；代理名单保留，切换为按名单代理后生效。", systemImage: "info.circle")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -317,6 +334,8 @@ struct ApplicationsView: View {
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
         guard store.canEditApplications else { return false }
+        let draftID = store.routingDraft?.id
+        let lineID = store.routingEditorConfiguration.activeProfileID
         let group = DispatchGroup()
         var urls: [URL] = []
         let lock = NSLock()
@@ -362,6 +381,8 @@ struct ApplicationsView: View {
         }
 
         group.notify(queue: .main) {
+            guard store.canEditApplications, store.routingDraft?.id == draftID,
+                  store.routingEditorConfiguration.activeProfileID == lineID else { return }
             if !urls.isEmpty {
                 store.addApplications(from: urls, excluded: excluded)
             }

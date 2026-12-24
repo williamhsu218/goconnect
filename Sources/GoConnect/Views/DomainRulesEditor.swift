@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 /// The enclosing page owns the rule list and decides when changes are saved.
 struct DomainRulesEditor: View {
+    let targetName: String
+    let readSources: () -> [DirectRuleSource]
     let readRules: () -> [DomainRule]
     let writeRules: ([DomainRule]) throws -> Void
     var readOnly = false
@@ -18,15 +20,14 @@ struct DomainRulesEditor: View {
     private var rules: [DomainRule] { readRules() }
 
     var body: some View {
-        Section("\(savesImmediately ? "规则" : "直连域名与 IP") · \(rules.count) 条") {
-            Text("按名单代理和全局模式共用这些规则。匹配的域名、IP 或网段优先直连。")
+        Section("\(savesImmediately ? "规则" : "直连域名与 IP") · \(rules.count) / \(DomainRule.maximumCount) 条") {
+            Text("本线路的手动规则优先于 App 名单。本机代理也会使用这些规则。")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Button("导入地址…", systemImage: "square.and.arrow.down") { importing = true }
-                    .appInlineActionStyle().disabled(readOnly)
-                Button("导出地址…", systemImage: "square.and.arrow.up") { exporting = true }
-                    .appInlineActionStyle().disabled(rules.isEmpty)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { fileActions; copyMenu }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { fileActions; copyMenu }
             }
             if !readOnly {
                 HStack(spacing: 12) {
@@ -41,7 +42,7 @@ struct DomainRulesEditor: View {
                 }
                 Toggle("包含子域名", isOn: $subdomains).font(.callout)
                     .disabled((try? DomainRule(domain).isAddress) == true)
-                Text(savesImmediately ? "更改自动保存，下次连接生效。" : "点击“保存线路”后保存更改。")
+                Text(savesImmediately ? "更改自动保存，下次连接生效。" : "更改只写入草稿，保存后生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let error {
@@ -53,7 +54,7 @@ struct DomainRulesEditor: View {
                 .font(.caption)
             }
             if rules.isEmpty {
-                Text("尚未设置自定义规则；本地和 Tailscale 例外保留，其它流量按 App 模式分流。").font(.callout).foregroundStyle(.secondary).padding(.vertical, 20)
+                Text("尚未添加手动规则。本地网络、Tailscale 和已勾选的共享规则仍生效。").font(.callout).foregroundStyle(.secondary).padding(.vertical, 20)
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(rules) { rule in
@@ -75,8 +76,8 @@ struct DomainRulesEditor: View {
             }
             FullRowDisclosure("匹配与导入说明", isExpanded: $showingHelp) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("每条线路独立保存。根据目标 IP 和可识别的域名匹配。加密隐藏域名或仅使用 IP 的请求可能无法匹配域名规则。仅添加确实需要直连的子网，避免把公司内网一并放行。")
-                    Text("支持 UTF-8 文本，每行一个域名、IP 或网段。导入先预览，再合并新增规则。")
+                    Text("手动规则按线路独立保存。根据目标 IP 和可识别的域名匹配。加密隐藏域名或仅使用 IP 的请求可能无法匹配域名规则。仅添加确实需要直连的子网，避免把公司内网一并放行。")
+                    Text("支持 UTF-8 文本，每行一个域名、IP 或网段。也可以从其他线路复制已保存的规则。确认后只合并新增项，后续修改互不影响。")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -103,23 +104,53 @@ struct DomainRulesEditor: View {
             }
         }
         .sheet(item: $importPreview) { preview in
-            DirectRuleImportView(preview: preview) {
+            DirectRuleImportView(preview: preview, targetName: targetName, savesImmediately: savesImmediately) {
                 guard !readOnly else { return }
-                guard rules == preview.original else {
-                    error = "草稿已变化，请重新导入以确认新增地址。"; return
+                do {
+                    apply(try preview.confirmedRules(current: rules, sources: readSources()))
+                } catch {
+                    self.error = "来源或目标线路已变化，请重新预览。"
                 }
-                apply(preview.merged)
             }
         }
         .onChange(of: readOnly) { _, locked in
             if locked { importing = false; importPreview = nil }
         }
     }
+
+    private var fileActions: some View {
+        HStack(spacing: 12) {
+            Button("导入地址…", systemImage: "square.and.arrow.down") { importing = true }
+                .appInlineActionStyle().disabled(readOnly)
+            Button("导出地址…", systemImage: "square.and.arrow.up") { exporting = true }
+                .appInlineActionStyle().disabled(rules.isEmpty)
+        }
+    }
+
+    @ViewBuilder private var copyMenu: some View {
+        let sources = readSources()
+        if !sources.isEmpty {
+            Menu("从线路复制", systemImage: "doc.on.doc") {
+                ForEach(sources) { source in
+                    Button("\(source.name) · \(source.rules.count) 条") {
+                        guard !readOnly else { return }
+                        do {
+                            importPreview = try DirectRuleImport(copying: source, existing: rules)
+                            error = nil
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton).fixedSize().disabled(readOnly)
+            .help("预览其他线路已保存的直连规则，仅复制新增项")
+        }
+    }
+
     private func add() {
         guard !readOnly else { return }
         do {
             let rule = try DomainRule(domain, includeSubdomains: subdomains)
-            guard rules.count < 256 || rules.contains(where: { $0.id == rule.id }) else { throw ConfigurationError.invalidDomainRules }
+            guard rules.count < DomainRule.maximumCount || rules.contains(where: { $0.id == rule.id }) else { throw ConfigurationError.invalidDomainRules }
             if apply(rules.filter { $0.id != rule.id } + [rule]) { domain = "" }
         } catch { self.error = error.localizedDescription }
     }

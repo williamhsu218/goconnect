@@ -172,12 +172,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         add(store.connectionDisplayTitle, symbol: state == .connected && store.pathHealth?.state == "degraded" ? "exclamationmark.circle.fill" : state.symbol, enabled: false)
         add(connection.displayName, symbol: "server.rack", enabled: false)
         add(connection.connectionSummary, enabled: false)
-        do {
+        if connection.localProxyOnly {
+            if let port = store.localProxyPort {
+                add("127.0.0.1:\(port) · HTTP / SOCKS5", symbol: "network", enabled: false)
+                add("复制临时密码", symbol: "doc.on.doc", enabled: store.phase == "connected") { [weak self] in
+                    self?.store.copyLocalProxyPassword()
+                }
+            }
+        } else {
             add(connection.routingMode == .global ? "直连 App / 服务：\(connection.excludedApplications.count) 个" : "代理应用与服务：\(connection.applications.count) 个", enabled: false)
-
-            add("直连域名与 IP：\(connection.directDomains.count) 条", enabled: false)
         }
-        if connection.usesCompanyRoutes { add("同线路公司网段：\(connection.remoteNetworks.count) 条", enabled: false) }
+        let groupCount = connection.ruleSetIDs.count
+        add("手动直连 \(connection.directDomains.count) 条 · 共享规则集 \(groupCount) 组", enabled: false)
+        if !connection.localProxyOnly && connection.usesCompanyRoutes { add("同线路公司网段：\(connection.remoteNetworks.count) 条", enabled: false) }
         menu.addItem(.separator())
         add(policy.actionTitle, symbol: state.isOn ? "stop.circle" : "power",
             enabled: policy.actionEnabled, key: "k", modifiers: [.command, .shift]) { [weak self] in
@@ -205,14 +212,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if !policy.quickConnectEnabled {
             let reason = !store.configurationReadable ? "配置读取异常，请打开诊断"
                 : store.nodeLatency.isRunning ? "节点测试结束后可快速连接"
+                : store.routingDraft != nil ? "处理分流草稿后可快速连接"
                 : store.profileDraft != nil ? "结束线路编辑后可快速连接"
-                : "断开当前连接后可切换线路"
+                : store.canBeginRoutingDraft ? "可在主窗口选择线路并确认重连"
+                : "结束当前操作后可快速连接"
             add(reason, enabled: false)
         }
-        if store.companyAccessMode == .direct {
+        if !connection.localProxyOnly && store.companyAccessMode == .direct {
             menu.addItem(.separator())
             add("公司网络 · 公司内网直连", symbol: "building.2", enabled: false)
-        } else if store.companyAccessMode == .vpn {
+        } else if !connection.localProxyOnly && store.companyAccessMode == .vpn {
             menu.addItem(.separator())
             add("公司副连接 · " + store.company.statusTitle, symbol: "building.2", enabled: false)
             let currentID = store.company.activeProfileID ?? store.selectedCompanyProfileID

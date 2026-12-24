@@ -17,9 +17,6 @@ var tailnetIPv4 = netip.MustParsePrefix("100.64.0.0/10")
 var tailnetIPv6 = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 var safeTunInterface = regexp.MustCompile(`^(utun|tun)[0-9]{1,5}$`)
 
-// Mihomo reserves the first address in the pool for its mapping gateway.
-var managedDNSGatewayHost = netip.PrefixFrom(netip.MustParsePrefix(managedDNSFakeIPRange).Masked().Addr().Next(), 32)
-
 type tailscaleBypass struct {
 	Interfaces []string
 	Prefixes   []netip.Prefix
@@ -125,12 +122,20 @@ func scopedCloningDefaults(lines []string) map[[2]string]bool {
 // A scoped default can leave a cloned host route for the reserved gateway
 // across reconnects. Both conflict scans must recognize the same cached route.
 func isManagedDNSGatewayCache(prefix netip.Prefix, fields []string, defaults map[[2]string]bool) bool {
-	if prefix != managedDNSGatewayHost || !defaults[[2]string{fields[3], fields[1]}] {
+	if prefix.Bits() != 32 || !defaults[[2]string{fields[3], fields[1]}] {
 		return false
 	}
 	flags := fields[2]
-	return strings.Contains(flags, "U") && strings.Contains(flags, "H") && strings.Contains(flags, "I") &&
-		strings.Contains(flags, "W") && !strings.ContainsAny(flags, "SBRGLY")
+	if !strings.Contains(flags, "U") || !strings.Contains(flags, "H") || !strings.Contains(flags, "I") ||
+		!strings.Contains(flags, "W") || strings.ContainsAny(flags, "SBRGLY") {
+		return false
+	}
+	for _, pool := range managedDNSPools {
+		if prefix.Addr() == pool.Addr() {
+			return true
+		}
+	}
+	return false
 }
 
 func tailscaleRoutePrefixes(table string, interfaces []string) []netip.Prefix {

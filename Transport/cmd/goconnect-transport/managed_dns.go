@@ -17,11 +17,39 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// Keep the core configuration and the pre-TUN conflict check on the same pool.
+// Disjoint candidates stay inside 198.18/15. Keep 198.19.224/19 free for
+// GoConnect's own TUN addresses. Only the service may choose a pool, once per
+// session. A company access reload reuses the selection.
 const managedDNSFakeIPRange = "198.18.0.1/16"
 
+var managedDNSPools = [...]netip.Prefix{
+	netip.MustParsePrefix(managedDNSFakeIPRange),
+	netip.MustParsePrefix("198.19.0.1/17"),
+	netip.MustParsePrefix("198.19.128.1/18"),
+	netip.MustParsePrefix("198.19.192.1/19"),
+}
+
+func (r routeRequest) mappingPool() netip.Prefix {
+	if r.fakeIPPool.IsValid() {
+		return r.fakeIPPool
+	}
+	return managedDNSPools[0]
+}
+
+func reservedMappingAddress(a netip.Addr) bool {
+	for _, pool := range managedDNSPools {
+		if pool.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
 func usesManagedDNSFakeIP(r routeRequest) bool {
-	return r.managedDNS != nil && !r.ProbeOnly && r.mode() == modeWhitelist
+	// In global mode AppPaths lists the exceptions. Resolve public names only
+	// after identifying the actual socket, never the shared system resolver.
+	return r.managedDNS != nil && !r.ProbeOnly && (r.mode() == modeWhitelist ||
+		(r.mode() == modeGlobal && r.DirectAppDNS && len(r.AppPaths) > 0))
 }
 
 type nativeResolver struct {
@@ -120,6 +148,15 @@ func (r nativeResolver) upstreams(fallbackInterface string) []string {
 	return result
 }
 
+func (r nativeResolver) preferredForZone(zone string, previous nativeResolver) bool {
+	// A DHCP search suffix can coincide with a supplemental resolver.
+	// Use search order only between candidates with the same specificity.
+	if (r.domain == zone) != (previous.domain == zone) {
+		return r.domain == zone
+	}
+	return r.order < previous.order || (r.order == previous.order && previous.scoped && !r.scoped)
+}
+
 func (p managedDNSPlan) defaultResolver() (nativeResolver, error) {
 	var selected *nativeResolver
 	for i := range p.resolvers {
@@ -188,13 +225,13 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 				continue
 			}
 			previous, exists := privateResolvers[domain]
-			if !exists || resolver.order < previous.order || (resolver.order == previous.order && previous.scoped && !resolver.scoped) {
+			if !exists || resolver.preferredForZone(domain, previous) {
 				privateResolvers[domain] = resolver
 			}
 		}
 	}
-	for domain := range privateResolvers {
-		nativeZones = append(nativeZones, domain)
+	for domain, resolver := range privateResolvers {
+		policy["+."+domain] = resolver.upstreams(original.Interface)
 	}
 	if r.Company != nil {
 		nativeZones = append(nativeZones, r.Company.Domains...)
@@ -213,7 +250,10 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 		}
 	}
 	for _, rule := range r.DirectDomains {
-		if _, ip := directIPPrefix(rule.Domain); ip {
+		// A more specific exact/suffix entry wins over "+.zone" in the
+		// core. Leave the whole private zone to its assigned resolver,
+		// even if an explicit traffic exception names just one host.
+		if _, ip := directIPPrefix(rule.Domain); ip || hasPrivateResolver(rule.Domain, privateResolvers) {
 			continue
 		}
 		key := rule.Domain
@@ -228,8 +268,11 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 			policy[key] = direct
 		}
 	}
-	for domain, resolver := range privateResolvers {
-		policy["+."+domain] = resolver.upstreams(original.Interface)
+	if r.ruleSet != nil && len(r.ruleSet.domains) > 0 {
+		// Explicit "+.zone" resolver policies sort before the rule-set
+		// matcher in the JSON configuration and keep their own upstream.
+		// Fake-IP filtering below consumes the same provider key.
+		policy["rule-set:"+directDomainsProvider] = ipv4Direct
 	}
 	proxied := []string{"https://1.1.1.1/dns-query#GoConnect", "https://8.8.8.8/dns-query#GoConnect"}
 	config["dns"] = map[string]any{
@@ -250,7 +293,7 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 		// because a few applications are on the proxy list.
 		dns := config["dns"].(map[string]any)
 		dns["enhanced-mode"] = "fake-ip"
-		dns["fake-ip-range"] = managedDNSFakeIPRange
+		dns["fake-ip-range"] = r.mappingPool().String()
 		// ULA fake AAAA records make public websites look like LAN devices to
 		// browsers' Local Network Access checks. Keep IPv6 enabled, but leave
 		// only the synthetic IPv6 pool empty: the core returns NODATA without
@@ -275,6 +318,16 @@ func configureManagedDNS(config map[string]any, r routeRequest, original origina
 	// port-53 packet: explicitly addressed corporate/private DNS must retain its
 	// existing route and destination. Application-owned encrypted DNS is outside
 	// this native resolver policy and follows the application's traffic routing.
+}
+
+func hasPrivateResolver(name string, resolvers map[string]nativeResolver) bool {
+	for name != "" {
+		if _, ok := resolvers[name]; ok {
+			return true
+		}
+		_, name, _ = strings.Cut(name, ".")
+	}
+	return false
 }
 
 func managedDNSReady(port uint16) error {

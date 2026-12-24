@@ -3,7 +3,7 @@ import Foundation
 /// A portable, address-only list. Import never changes a profile or a live route.
 public enum DirectRuleFile {
     public static let maximumBytes = 65_536
-    public static let maximumRules = 256
+    public static let maximumRules = DomainRule.maximumCount
 
     public static func read(_ url: URL) throws -> [DomainRule] {
         let handle = try FileHandle(forReadingFrom: url)
@@ -65,8 +65,27 @@ public enum DirectRuleFile {
     }
 }
 
+/// Only saved addresses cross the profile boundary. A preview is a one-time
+/// copy and never holds a server, an application list or a subscription.
+public struct DirectRuleSource: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let rules: [DomainRule]
+
+    public static func available(in configuration: Configuration, excluding target: UUID) -> [Self] {
+        let lines = configuration.connections
+        let counts = Dictionary(grouping: lines, by: \.displayName).mapValues(\.count)
+        return lines.enumerated().compactMap { index, line in
+            guard line.id != target, !line.directDomains.isEmpty else { return nil }
+            let name = counts[line.displayName] == 1 ? line.displayName : "\(line.displayName)（线路 \(index + 1)）"
+            return Self(id: line.id, name: name, rules: line.directDomains)
+        }
+    }
+}
+
 public struct DirectRuleImport: Identifiable {
     public let id = UUID()
+    public let source: DirectRuleSource?
     public let original: [DomainRule]
     public let additions: [DomainRule]
     public let existingCount: Int
@@ -74,13 +93,37 @@ public struct DirectRuleImport: Identifiable {
     public var merged: [DomainRule] { original + additions }
 
     public init(imported: [DomainRule], existing: [DomainRule]) throws {
+        try self.init(imported: imported, existing: existing, source: nil)
+    }
+
+    public init(copying source: DirectRuleSource, existing: [DomainRule]) throws {
+        try self.init(imported: source.rules, existing: existing, source: source)
+    }
+
+    private init(imported: [DomainRule], existing: [DomainRule], source: DirectRuleSource?) throws {
+        self.source = source
         original = existing
-        // Revalidate public model values and remove file duplicates through the same parser.
-        let validated = try DirectRuleFile.parse(Data(DirectRuleFile.export(imported).utf8))
-        additions = validated.filter { rule in !existing.contains { $0.domain == rule.domain } }
+        guard !imported.isEmpty else { throw DirectRuleFileError.empty }
+        // The file parser already removed duplicate lines. Validate typed
+        // values directly so a saved string cannot introduce new file lines.
+        let validated = try DomainRule.validated(imported)
+        let current = try DomainRule.validated(existing)
+        let scopes = Dictionary(uniqueKeysWithValues: current.map { ($0.domain, $0.includeSubdomains) })
+        additions = validated.filter { scopes[$0.domain] == nil }
         existingCount = validated.count - additions.count
-        conflictCount = validated.filter { rule in existing.contains { $0.domain == rule.domain && $0.includeSubdomains != rule.includeSubdomains } }.count
+        conflictCount = validated.filter { rule in
+            guard let scope = scopes[rule.domain] else { return false }
+            return scope != rule.includeSubdomains
+        }.count
         guard existing.count + additions.count <= DirectRuleFile.maximumRules else { throw DirectRuleFileError.tooMany }
+        _ = try DomainRule.validated(current + additions)
+    }
+
+    public func confirmedRules(current: [DomainRule], sources: [DirectRuleSource]) throws -> [DomainRule] {
+        guard current == original, source.map(sources.contains) ?? true else {
+            throw ConfigurationError.profileChanged
+        }
+        return merged
     }
 }
 
@@ -89,7 +132,7 @@ public enum DirectRuleFileError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .tooLarge: return "文件超过 64 KB，请缩小直连地址清单。"
-        case .tooMany: return "合并后最多支持 256 条直连规则；尚未修改草稿。"
+        case .tooMany: return "合并后最多支持 \(DirectRuleFile.maximumRules) 条直连规则。未做更改。"
         case .encoding: return "请使用 UTF-8 编码的文本文件。"
         case .empty: return "文件中没有可导入的直连地址。"
         case .line(let number): return "第 \(number) 行无效。请填写域名、IP、网段，或使用指向 DIRECT 的 DOMAIN / DOMAIN-SUFFIX / IP-CIDR / IP-CIDR6 规则；不支持完整订阅或代理规则。"

@@ -105,6 +105,8 @@ func main() {
 		err = subscriptionCommand(ctx, false)
 	case "subscription-file":
 		err = subscriptionFileCommand(ctx)
+	case "rule-set-fetch":
+		err = ruleSetFetchCommand(ctx)
 	case "proxy-front":
 		err = proxyFrontSession(ctx)
 	case "company-test":

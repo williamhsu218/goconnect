@@ -1,6 +1,7 @@
 import Foundation
 
 public struct DomainRule: Codable, Equatable, Identifiable, Sendable {
+    public static let maximumCount = 512
     public var domain: String
     public var includeSubdomains: Bool
     public var id: String { domain }
@@ -17,15 +18,20 @@ public struct DomainRule: Codable, Equatable, Identifiable, Sendable {
               labels.allSatisfy({ label in
                   !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-" &&
                   label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
-              }), !labels.allSatisfy({ Int($0) != nil }) else { throw DomainRuleError.invalid }
+              }), !labels.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { throw DomainRuleError.invalid }
         domain = value; self.includeSubdomains = includeSubdomains
     }
 
     public static func validated(_ rules: [DomainRule]) throws -> [DomainRule] {
-        guard rules.count <= 256 else { throw ConfigurationError.invalidDomainRules }
+        guard rules.count <= maximumCount else { throw ConfigurationError.invalidDomainRules }
         let normalized = try rules.map { try DomainRule($0.domain, includeSubdomains: $0.includeSubdomains) }
         guard Set(normalized.map(\.domain)).count == normalized.count else {
             throw ConfigurationError.invalidDomainRules
+        }
+        // A long list can exceed the wire limit even when the count fits.
+        // RouteClient also checks the complete session, including paths and gateways.
+        guard try JSONEncoder().encode(normalized).count <= RouteSession.maximumBytes else {
+            throw ConfigurationError.domainRulesTooLarge
         }
         return normalized
     }

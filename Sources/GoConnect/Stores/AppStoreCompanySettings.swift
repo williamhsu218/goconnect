@@ -89,7 +89,7 @@ extension AppStore {
 
     var canSaveCompanyConnectionSettings: Bool {
         configurationReadable && companyConfigurationReadable && !busy &&
-            !company.isRunning && !company.busy && profileDraft == nil && !updateOperationBlocked
+            !company.isRunning && !company.busy && profileDraft == nil && routingDraft == nil && !updateOperationBlocked
     }
 
     var canEditCompanyConnectionSettings: Bool {

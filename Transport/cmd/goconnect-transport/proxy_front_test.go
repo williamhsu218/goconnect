@@ -13,11 +13,11 @@ import (
 )
 
 func TestExplicitProxyNeverCapturesSystem(t *testing.T) {
-	r := proxyFrontRequest{Port: 31001, Token: strings.Repeat("x", 40), DirectDomains: []domainRule{{Domain: "example.org", IncludeSubdomains: true}}}
+	r := proxyFrontRequest{Port: 31001, Token: strings.Repeat("x", 40), Password: strings.Repeat("p", 40), DirectDomains: []domainRule{{Domain: "example.org", IncludeSubdomains: true}}}
 	if err := r.validate(); err != nil {
 		t.Fatal(err)
 	}
-	cfg := makeProxyFrontConfig(r, 31002, []localNetworkRoute{{Interface: "en0", Prefix: netip.MustParsePrefix("192.168.31.0/24")}})
+	cfg := makeProxyFrontConfig(r, []localNetworkRoute{{Interface: "en0", Prefix: netip.MustParsePrefix("192.168.31.0/24")}})
 	for _, key := range []string{"tun", "dns", "sniffer"} {
 		if cfg[key].(map[string]any)["enable"] != false {
 			t.Fatalf("%s captures system", key)
@@ -89,5 +89,66 @@ func TestStopChildAlsoStopsOrphanedHookGroup(t *testing.T) {
 	}
 	if !errors.Is(syscall.Kill(-cmd.Process.Pid, 0), syscall.ESRCH) {
 		t.Fatal("hook survived leader cleanup")
+	}
+}
+
+func TestProxyAnnouncementBoundedExactAndSingleUse(t *testing.T) {
+	name := "Mixed(http+socks)[GoConnectLocal]"
+	a := newProxyAnnouncement(name)
+	for _, invalid := range []string{
+		"SOCKS[GoConnectUpstream] proxy listening at: 127.0.0.1:64000",
+		name + " proxy listening at: 0.0.0.0:64000",
+		name + " proxy listening at: 127.0.0.1:80",
+		name + " proxy listening at: 127.0.0.1:70000",
+		name + " proxy listening at: 127.0.0.1:49002broken",
+		strings.Repeat("x", 2048) + name + " proxy listening at: 127.0.0.1:64000",
+	} {
+		a.Write([]byte(invalid + "\n"))
+		if a.complete || len(a.ready) != 0 || len(a.buf) != 0 {
+			t.Fatal("accepted invalid message")
+		}
+	}
+	for _, message := range []string{"level=info msg=\"Mixed(http+", "socks)[GoConnectLocal] proxy listening at: 127.0.0.1:5", "2310\"\n", name + " proxy listening at: 127.0.0.1:53100\n"} {
+		if n, err := a.Write([]byte(message)); n != len(message) || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	if !a.complete || len(a.ready) != 1 || <-a.ready != 52310 || a.buf != nil {
+		t.Fatal("missing first fragmented announcement or retained subsequent logs")
+	}
+}
+
+func TestLocalProxyCompanyScopePrecedesBroadDirectRules(t *testing.T) {
+	scope := &localCompanyScope{Mode: companyVPN, Networks: []string{"10.201.0.0/16"}, Domains: []string{"office.example"}}
+	r := proxyFrontRequest{Company: scope, Port: 31999, Token: strings.Repeat("t", 32), Password: strings.Repeat("p", 32),
+		DirectDomains: []domainRule{{Domain: "10.0.0.0/8"}}, ruleSet: fixtureRules(t, "+.office.example\n")}
+	for _, mode := range []string{companyVPN, companyDirect} {
+		scope.Mode = mode
+		if err := r.validate(); err != nil {
+			t.Fatal(err)
+		}
+		cfg := makeProxyFrontConfig(r, []localNetworkRoute{{Interface: "en0", Prefix: netip.MustParsePrefix("10.201.0.0/16")}})
+		rules := cfg["rules"].([]string)
+		target := "REJECT"
+		if mode == companyDirect {
+			target = "DIRECT"
+		}
+		policy := strings.Join(rules, "\n")
+		for _, match := range []string{"IP-CIDR,10.201.0.0/16," + target + ",no-resolve", "DOMAIN-SUFFIX,office.example," + target} {
+			i := strings.Index(policy, match)
+			if i < 0 || i > strings.Index(policy, "IP-CIDR,10.201.0.0/16,DIRECT") || i > strings.Index(policy, "IP-CIDR,10.0.0.0/8") || i > strings.Index(policy, "RULE-SET,GoConnectDirectDomains") {
+				t.Fatal("missing company protection or unsafe precedence", match)
+			}
+		}
+	}
+	for _, bad := range []localCompanyScope{
+		{Mode: "unrecognized", Networks: scope.Networks},
+		{Mode: companyVPN, Networks: []string{"0.0.0.0/0"}},
+		{Mode: companyVPN, Networks: scope.Networks, Domains: []string{"bad.example,DIRECT"}},
+	} {
+		r.Company = &bad
+		if r.validate() == nil {
+			t.Fatal("accepted invalid company scope")
+		}
 	}
 }

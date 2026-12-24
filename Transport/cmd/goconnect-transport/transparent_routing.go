@@ -165,7 +165,7 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 		direct["ip-version"] = "ipv4"
 	}
 	c["proxies"] = []map[string]any{
-		{"name": "GoConnect", "type": "socks5", "server": "127.0.0.1", "port": r.SOCKSPort, "username": "goconnect", "password": r.Token, "udp": true},
+		localSOCKSProxy(r.SOCKSPort, r.Token),
 		direct,
 	}
 	rules := []string{"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve", "DOMAIN-SUFFIX,local,OriginalNetwork"}
@@ -220,10 +220,9 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 		}
 		rules = append(rules, kind+","+value+",GoConnect,no-resolve")
 	}
+	rules = r.ruleSet.appendRules(c, rules, "OriginalNetwork")
 	target, fallback := "GoConnect", "OriginalNetwork"
-	if r.mode() == modeGlobal {
-		target, fallback = "OriginalNetwork", "GoConnect"
-	} else if usesManagedDNSFakeIP(r) && hasTransparentAddressRules(r, local, ts) {
+	if usesManagedDNSFakeIP(r) {
 		// Process attribution precedes real DNS. The pinned core resolves only
 		// inside these reserved sub-rules, using that process's chosen resolver,
 		// then rechecks the same address policy against a pinned real IP.
@@ -237,6 +236,11 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 			map[string]any{"name": "OriginalAddressPolicy", "type": "rematch", "target-sub-rule": nativeAddressRules})
 		target, fallback = "GoConnectAddressPolicy", "OriginalAddressPolicy"
 	}
+	if r.mode() == modeGlobal {
+		// In global mode an unknown or unmatched process always uses the
+		// protected resolver and exit, including during address rematching.
+		target, fallback = fallback, target
+	}
 	if !r.ProbeOnly {
 		// An application can reuse one UDP socket for different destinations.
 		// Keep each destination's policy and company gate independently matched.
@@ -245,8 +249,11 @@ func makeTransparentConfig(r routeRequest, device string, port uint16, original 
 			subRules = map[string][]string{}
 		}
 		subRules[udpDestinationRules] = []string{"MATCH,REJECT"} // Capability markers, never selected.
-		// Only after the final rule selects the primary SOCKS5 exit can
-		// unmodified IP peers on the same application socket share a port.
+		// Share a port only after final SOCKS5 selection. The extra marker
+		// permits reversible translations pinned by the protected resolver.
+		if usesManagedDNSFakeIP(r) {
+			subRules[udpPinnedExitRules] = []string{"MATCH,REJECT"}
+		}
 		subRules[udpSharedExitRules] = []string{"MATCH,REJECT"}
 		c["sub-rules"] = subRules
 	}
@@ -288,18 +295,7 @@ const nativeAddressRules = "goconnect-native-addresses"
 const proxyAddressRules = "goconnect-proxy-addresses"
 const udpDestinationRules = "goconnect-udp-destinations"
 const udpSharedExitRules = "goconnect-udp-shared-exit"
-
-func hasTransparentAddressRules(r routeRequest, local []localNetworkRoute, ts tailscaleBypass) bool {
-	if len(local) > 0 || len(ts.Prefixes) > 0 || len(r.RemoteNetworks) > 0 || r.Company != nil {
-		return true
-	}
-	for _, rule := range r.DirectDomains {
-		if _, ok := directIPPrefix(rule.Domain); ok {
-			return true
-		}
-	}
-	return false
-}
+const udpPinnedExitRules = "goconnect-udp-pinned-exit"
 
 // A scoped cached lookup may shadow the static entry in `route get`. Verify
 // ownership in the routing table and forwarding interface independently.
@@ -696,7 +692,7 @@ func transparentIPv4Routes() ([]netip.Prefix, error) {
 	return transparentIPv4RoutePrefixes(string(table)), nil
 }
 
-// Conflict discovery is independent of DIRECT policy: 198.18/16 is not RFC1918,
+// Conflict discovery is independent of DIRECT policy: 198.18/15 is not RFC1918,
 // and a static, interface, reject or blackhole route can still consume a mapping.
 // Default routes are expected and are excluded by parseRoutePrefix.
 func transparentIPv4RoutePrefixes(table string) []netip.Prefix {
@@ -725,10 +721,9 @@ type transparentAddressSpace struct {
 	original, outer originalNetwork
 }
 
-var errManagedDNSFakeIPConflict = fmt.Errorf("名单 DNS 映射地址池 %s 与既有网络或保留路径冲突，请调整冲突网络后重试", netip.MustParsePrefix(managedDNSFakeIPRange).Masked())
+var errManagedDNSFakeIPConflict = errors.New("按应用解析的 DNS 映射地址池与既有网络或保留路径冲突")
 
-// Pure preflight: never steal an existing more-specific route or choose another
-// pool. The interface snapshot is supplied so conflicts need no host mutation.
+// Check one candidate against a single snapshot, without modifying any route.
 func validateTransparentAddresses(r routeRequest, space transparentAddressSpace) error {
 	reserved := []netip.Prefix{netip.MustParsePrefix(systemCaptureAddress + "/30").Masked(), netip.MustParsePrefix(systemCaptureIPv6 + "/126").Masked()}
 	prefixes := append([]netip.Prefix(nil), space.interfaces...)
@@ -749,15 +744,27 @@ func validateTransparentAddresses(r routeRequest, space transparentAddressSpace)
 	if !usesManagedDNSFakeIP(r) {
 		return nil
 	}
-	pool := netip.MustParsePrefix(managedDNSFakeIPRange).Masked()
+	pool := r.mappingPool().Masked()
 	check := func(source string, p netip.Prefix) error {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		if pool.Overlaps(p) {
-			return fmt.Errorf("%w（%s）。", errManagedDNSFakeIPConflict, source)
+			return fmt.Errorf("%w（%s，%s）。", errManagedDNSFakeIPConflict, pool, source)
 		}
 		return nil
 	}
 	for _, p := range prefixes {
 		if err := check("本机接口或公司网段", p); err != nil {
+			return err
+		}
+	}
+	for _, value := range r.RemoteExcluded {
+		p, ok := remotePrefix(value)
+		if !ok {
+			return errors.New("invalid excluded prefix")
+		}
+		if err := check("公司排除网段", p); err != nil {
 			return err
 		}
 	}
@@ -779,6 +786,13 @@ func validateTransparentAddresses(r routeRequest, space transparentAddressSpace)
 	for _, rule := range r.DirectDomains {
 		if p, ok := directIPPrefix(rule.Domain); ok {
 			if err := check("直连 IP 规则", p); err != nil {
+				return err
+			}
+		}
+	}
+	if r.ruleSet != nil {
+		for _, p := range r.ruleSet.networks {
+			if err := check("共享直连规则", p); err != nil {
 				return err
 			}
 		}
@@ -817,7 +831,7 @@ func validateTransparentAddresses(r routeRequest, space transparentAddressSpace)
 
 // All new-session device/core/route/DNS operations stay in start, which cannot
 // run until both interface discovery and pure address validation succeed.
-func withValidatedTransparentAddresses(r routeRequest, space transparentAddressSpace, interfaces, routes func() ([]netip.Prefix, error), start func() error) error {
+func withValidatedTransparentAddresses(r routeRequest, space transparentAddressSpace, interfaces, routes func() ([]netip.Prefix, error), start func(routeRequest) error) error {
 	var err error
 	space.interfaces, err = interfaces()
 	if err != nil {
@@ -828,11 +842,23 @@ func withValidatedTransparentAddresses(r routeRequest, space transparentAddressS
 		if err != nil {
 			return err
 		}
+		for _, pool := range managedDNSPools {
+			r.fakeIPPool = pool
+			err = validateTransparentAddresses(r, space)
+			if errors.Is(err, errManagedDNSFakeIPConflict) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			return start(r)
+		}
+		return fmt.Errorf("%w，所有候选网段均被占用，请调整冲突网络后重试。", errManagedDNSFakeIPConflict)
 	}
 	if err = validateTransparentAddresses(r, space); err != nil {
 		return err
 	}
-	return start()
+	return start(r)
 }
 
 func transparentSession(ctx context.Context, path string, uid uint32, pid int) (result error) {
@@ -851,6 +877,16 @@ func transparentSession(ctx context.Context, path string, uid uint32, pid int) (
 	c.snapshot.RoutingMode = c.request.mode()
 	c.write("starting")
 	defer c.finishSession(&result)
+	if m := c.request.RuleSet; m != nil {
+		data, _, readErr := readOwnedBounded(c.directory, "direct-rules.txt", c.uid, int64(m.Bytes))
+		if readErr != nil {
+			return errInvalidRuleSet
+		}
+		c.request.ruleSet, e = m.parse(data)
+		if e != nil {
+			return e
+		}
+	}
 	exitLog.stage = "lock"
 	lock, e := captureLock()
 	if e != nil {
@@ -907,7 +943,11 @@ func transparentSession(ctx context.Context, path string, uid uint32, pid int) (
 	}
 	exitLog.stage = "address"
 	space := transparentAddressSpace{local: local, tailscale: ts, original: original, outer: outerOriginal}
-	return withValidatedTransparentAddresses(r, space, transparentInterfacePrefixes, transparentIPv4Routes, func() error {
+	return withValidatedTransparentAddresses(r, space, transparentInterfacePrefixes, transparentIPv4Routes, func(selected routeRequest) error {
+		c.request = selected
+		if selected.fakeIPPool.IsValid() {
+			c.snapshot.FakeIPPool = selected.fakeIPPool.Masked().String()
+		}
 		exitLog.stage = "device"
 		device, e := chooseDevice()
 		if e != nil {

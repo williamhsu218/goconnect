@@ -1,12 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -39,20 +39,35 @@ func TestManagedTunChildEnvironmentIsScopedAndOverridesHostDetection(t *testing.
 }
 
 // Use the actual bundled parser without enabling TUN or altering any OS route.
-// This catches Mihomo silently dropping inet6-address on an IPv4-only Mac.
-func TestLiveManagedTunKeepsIPv6Configuration(t *testing.T) {
-	runtime := os.Getenv("GOCONNECT_TEST_RUNTIME")
-	if runtime == "" {
+// Check both families and all DNS pools. An enabled TUN is not needed to see
+// whether the parsed IPv4 address was silently replaced by the DNS pool.
+func TestLiveManagedTunAddresses(t *testing.T) {
+	if os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
 		t.Skip("packaged runtime required")
 	}
+	t.Run("no-mapping", func(t *testing.T) { checkManagedTunAddresses(t, "") })
+	for _, pool := range managedDNSPools {
+		t.Run(pool.String(), func(t *testing.T) { checkManagedTunAddresses(t, pool.String()) })
+	}
+}
+
+func checkManagedTunAddresses(t *testing.T, pool string) {
+	t.Helper()
+	runtime := os.Getenv("GOCONNECT_TEST_RUNTIME")
 	t.Setenv("SKIP_SYSTEM_IPV6_CHECK", "0")
 	port, err := freePort()
 	if err != nil {
 		t.Fatal(err)
 	}
-	token := strings.Repeat("isolated-ipv6-", 4)
+	token := rand.Text() + rand.Text()
 	config := makeSharedCompanyConfig(routeRequest{SOCKSPort: 9, Token: token}, "utun998", port)
 	config["tun"].(map[string]any)["enable"] = false
+	if pool != "" {
+		config["dns"] = map[string]any{
+			"enable": true, "listen": "", "enhanced-mode": "fake-ip", "fake-ip-range": pool,
+			"nameserver": []string{"127.0.0.1"}, "default-nameserver": []string{"127.0.0.1"},
+		}
+	}
 	data, err := json.Marshal(config)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +88,8 @@ func TestLiveManagedTunKeepsIPv6Configuration(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	client := &http.Client{Timeout: 200 * time.Millisecond}
+	client := &http.Client{Timeout: 200 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		request, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/configs", port), nil)
@@ -86,6 +102,7 @@ func TestLiveManagedTunKeepsIPv6Configuration(t *testing.T) {
 		var body struct {
 			Tun struct {
 				Enable       bool     `json:"enable"`
+				Inet4Address []string `json:"inet4-address"`
 				Inet6Address []string `json:"inet6-address"`
 			} `json:"tun"`
 		}
@@ -96,6 +113,9 @@ func TestLiveManagedTunKeepsIPv6Configuration(t *testing.T) {
 		}
 		if body.Tun.Enable {
 			t.Fatal("test must never enable an OS TUN")
+		}
+		if len(body.Tun.Inet4Address) != 1 || body.Tun.Inet4Address[0] != systemCaptureAddress+"/30" {
+			t.Fatalf("bundled parser replaced managed IPv4 configuration: %v", body.Tun.Inet4Address)
 		}
 		if len(body.Tun.Inet6Address) != 1 || body.Tun.Inet6Address[0] != systemCaptureIPv6+"/126" {
 			t.Fatalf("bundled parser discarded managed IPv6 configuration: %v", body.Tun.Inet6Address)

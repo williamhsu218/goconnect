@@ -257,7 +257,7 @@ struct PreferencesView: View {
     private var privacyAndLicenseSection: some View {
         Section("隐私与许可") {
             FullRowDisclosure("隐私与存储说明", isExpanded: $showingPrivacyDetails) {
-                Text("AnyConnect 密码保存在内存或钥匙串；订阅地址及节点凭据保存在仅当前用户可读的本机缓存。订阅更新会访问服务商地址，不记录访问网址。连接期间公网 DNS 由主线路接管；启用公司副连接时，仅配置的公司域名交由公司 DNS 处理。")
+                Text("AnyConnect 密码保存在内存或钥匙串。订阅地址及节点凭据保存在仅当前用户可读的本机缓存。订阅更新会访问服务商地址，不记录访问网址。按名单代理或开启直连 App 原网络 DNS 时，原网络可见直连应用通过系统解析的域名。启用公司副连接时，仅配置的公司域名交由公司 DNS 处理。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -26,23 +26,45 @@ final class RouteClient {
     static func encodeSession(_ session: inout RouteSession) throws -> Data {
         let encoder = JSONEncoder()
         var data = try encoder.encode(session)
-        while data.count > 65_536, var gateways = session.company?.alternateGateways, !gateways.isEmpty {
+        while data.count > RouteSession.maximumBytes, var gateways = session.company?.alternateGateways, !gateways.isEmpty {
             gateways.removeLast()
             session.company?.alternateGateways = gateways.isEmpty ? nil : gateways
             data = try encoder.encode(session)
         }
-        if data.count > 65_536, session.company?.accessMode == .off {
+        if data.count > RouteSession.maximumBytes, session.company?.accessMode == .off {
             session.company = nil
             data = try encoder.encode(session)
         }
-        guard data.count <= 65_536 else {
+        guard data.count <= RouteSession.maximumBytes else {
             throw CompanyConnectionError.invalid("分流配置过大，请精简规则后重试。")
         }
         return data
     }
 
+    /// Use the same encoder and limits before a user-approved restart. Reserve
+    /// space for the as-yet unknown gateway, port and interface binding.
+    func preflight(_ value: Configuration, company: CompanyReservation?, ruleSet: RuleSetManifest? = nil) throws {
+        let line = value.activeConnection
+        let paths = try ApplicationRoutingSupport.routingPaths(for: value.routingApplications)
+        let directPaths = value.routingMode == .whitelist
+            ? try ApplicationRoutingSupport.directRoutingPaths(for: value.excludedApplications) : []
+        let parent = company == nil ? temporaryDirectory : URL(fileURLWithPath: "/private/tmp")
+        var session = RouteSession(ownerPID: ProcessInfo.processInfo.processIdentifier,
+                                   controlDirectory: parent.appendingPathComponent("gcc-00000000").path,
+                                   token: String(repeating: "x", count: 72), socksPort: .max, appPaths: paths,
+                                   gateway: String(repeating: "0", count: 45), routingMode: value.routingMode,
+                                   directDomains: value.effectiveDirectDomains)
+        session.company = company
+        session.ruleSet = ruleSet
+        session.directAppPaths = directPaths
+        if line.usesDirectAppDNS { session.directAppDNS = true }
+        if line.usesCompanyRoutes { session.remoteNetworks = try RemoteNetwork.validated(line.remoteNetworks) }
+        if line.subscription != nil { session.boundGateway = BoundGateway(interface: String(repeating: "x", count: 15), port: .max) }
+        _ = try Self.encodeSession(&session)
+    }
+
     @discardableResult
-    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = [], boundGateway: BoundGateway? = nil) throws -> CompanyReservation? {
+    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = [], boundGateway: BoundGateway? = nil, directAppDNS: Bool = false, ruleSet: RuleSetSnapshot? = nil) throws -> CompanyReservation? {
         let paths = try ApplicationRoutingSupport.routingPaths(for: apps)
         let directPaths: [String]
         if mode == .whitelist {
@@ -61,8 +83,15 @@ final class RouteClient {
             session.company = company
             session.boundGateway = boundGateway
             session.directAppPaths = directPaths
+            if mode == .global, directAppDNS, !paths.isEmpty { session.directAppDNS = true }
             session.remoteNetworks = try RemoteNetwork.validated(remoteNetworks)
             session.remoteExcluded = try RemoteNetwork.validated(remoteExcluded)
+            if let ruleSet {
+                let rules = dir.appendingPathComponent("direct-rules.txt")
+                try ruleSet.data.write(to: rules, options: .withoutOverwriting)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rules.path)
+                session.ruleSet = ruleSet.manifest
+            }
             let url = dir.appendingPathComponent("session.json")
             try Self.encodeSession(&session).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)

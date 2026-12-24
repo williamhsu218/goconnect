@@ -22,6 +22,10 @@ extension AppStore {
             let cache = FileManager.default.fileExists(atPath: cacheURL.path)
                 ? try Self.readTestImport([Subscription].self, from: cacheURL) : []
             let merged = try Self.mergeTestProfiles(source: source, cache: cache, into: configuration, subscriptions: subscriptions)
+            let production = ConfigurationFile(url: configURL).ruleSetCache
+            for set in merged.0.ruleSets where !configuration.ruleSets.contains(set) {
+                try file.ruleSetCache.store(production.read(set), for: set)
+            }
             try subscriptionFile.save(merged.1)
             try file.save(merged.0)
             configuration = merged.0; subscriptions = merged.1
@@ -51,6 +55,11 @@ extension AppStore {
             result.connections.append(line); ids.insert(line.id)
         }
         guard !result.connections.isEmpty, result.connections.count <= 64 else { throw CompanyConnectionError.invalid("复制后线路数量须为 1–64 条。") }
+        let used = Set(result.connections.flatMap(\.ruleSetIDs))
+        for set in source.ruleSets where used.contains(set.id) && !result.ruleSets.contains(set) {
+            result.ruleSets.append(set)
+        }
+        try result.validateRuleSets()
         if fresh { result.activeProfileID = source.activeProfileID }
         var items = subscriptions
         var subscriptionIDs = Set(items.map(\.id))

@@ -859,26 +859,34 @@
  		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
  			originMetadata := metadata  // save origin metadata
  			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
-@@ -461,6 +481,18 @@
+@@ -461,6 +481,26 @@
  			if err != nil {
  				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
  				return nil, nil, err
 +			}
 +
-+			if exitKey := goConnectUDPExitKey(packet.Key(), originMetadata, metadata, proxy); exitKey != "" {
++			if exitKey, translate := goConnectUDPExitKey(packet.Key(), originMetadata, metadata, proxy); exitKey != "" {
++				wire, origin := metadata.AddrPort(), originMetadata.AddrPort()
 +				exit, exists := natTable.GetOrCreate(exitKey, func() C.PacketSender {
-+					return &goConnectUDPExit{packetSender: newPacketSender(), adapter: proxy}
++					// Claim the first endpoint before publishing the group. A
++					// simultaneous alias must never strand the initial dial.
++					group := &goConnectUDPExit{packetSender: newPacketSender(), adapter: proxy, literalOnly: !translate}
++					group.claimPeer(wire, origin)
++					return group
 +				})
-+				go queue.forwardGoConnectUDP(key, sender, exit.(*goConnectUDPExit))
-+				if exists {
-+					// The shared writer already owns its dial and read loop.
-+					return nil, nil, nil
++				group := exit.(*goConnectUDPExit)
++				if !exists || group.claimPeer(wire, origin) {
++					go queue.forwardGoConnectUDP(key, sender, group, wire)
++					if exists {
++						// The shared writer already owns its dial and read loop.
++						return nil, nil, nil
++					}
++					owner, ownerKey = exit, exitKey
 +				}
-+				owner, ownerKey = exit, exitKey
  			}
  
  			dialMetadata := metadata.Pure()
-@@ -478,22 +510,24 @@
+@@ -478,22 +518,24 @@
  
  			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
  
@@ -908,7 +916,7 @@
  		}()
  	}
  	sender.Send(packet) // nonblocking
-@@ -558,7 +592,10 @@
+@@ -558,7 +600,10 @@
  	}
  
  	dialMetadata := metadata
@@ -920,7 +928,7 @@
  		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
  			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
  				dialMetadata.DstIP = dstIp
-@@ -704,6 +741,9 @@
+@@ -704,6 +749,9 @@
  				return rematchProxy, rematchRule, nil
  			}
  			log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
@@ -941,49 +949,84 @@
  	ctx, cancel := context.WithCancel(context.Background())
  	ch := make(chan C.PacketAdapter, senderCapacity)
  	return &packetSender{
+@@ -192,10 +192,14 @@
+ 		fromAddrPort := fromUDPAddr.AddrPort()
+ 		fromAddr := fromAddrPort.Addr().Unmap()
+ 
+-		// restore DestinationNAT
+-		fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
+-
+-		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
++		// A shared GoConnect exit can have different origins on two ports
++		// of the same IP. Ordinary senders retain their address-only NAT.
++		if exit, ok := sender.(*goConnectUDPExit); ok {
++			fromAddrPort = exit.restorePeer(netip.AddrPortFrom(fromAddr, fromAddrPort.Port()))
++		} else {
++			fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
++			fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
++		}
+ 
+ 		_, err = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
+ 		if put != nil {
 --- /dev/null
 +++ b/tunnel/goconnect_udp.go
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,154 @@
 +package tunnel
 +
 +import (
 +	"fmt"
++	"net"
 +	"net/netip"
++	"sync"
 +	"time"
 +
++	"github.com/metacubex/mihomo/component/resolver"
 +	C "github.com/metacubex/mihomo/constant"
 +)
 +
 +// This is a second key, computed only AFTER sniffing and matching each target.
 +// Only the primary SOCKS adapter accepts datagrams for multiple peers. Keep
-+// direct, company, rematched DNS, and translated addresses on their own paths.
-+func goConnectUDPExitKey(source string, original, matched *C.Metadata, proxy C.Proxy) string {
++// direct, company and unverified address translations on their own paths.
++func goConnectUDPExitKey(source string, original, matched *C.Metadata, proxy C.Proxy) (string, bool) {
 +	if matched.NetWork != C.UDP || proxy == nil || proxy.Type() != C.Socks5 || proxy.Name() != "GoConnect" ||
 +		(matched.Type != C.TUN && matched.Type != C.SOCKS5) ||
-+		!original.DstIP.IsValid() || original.DstIP != matched.DstIP || original.DstPort != matched.DstPort ||
-+		original.Host != "" || matched.Host != "" || matched.SniffHost != "" ||
++		!original.DstIP.IsValid() || !matched.DstIP.IsValid() || original.DstPort != matched.DstPort ||
++		original.Host != "" || matched.SniffHost != "" ||
 +		matched.SpecialProxy != "" || matched.DstPort == 0 {
-+		return ""
++		return "", false
 +	}
 +	configMux.RLock()
 +	_, scoped := subRules["goconnect-udp-destinations"]
 +	_, reuse := subRules["goconnect-udp-shared-exit"]
++	_, pinned := subRules["goconnect-udp-pinned-exit"]
 +	configMux.RUnlock()
 +	if !scoped || !reuse {
-+		return ""
++		return "", false
++	}
++
++	// A named STUN server and a literal ICE peer must observe the same
++	// upstream port. Only accept the address already resolved and checked by
++	// the protected policy. Never resolve the name a second time here.
++	if original.DstIP != matched.DstIP || matched.Host != "" {
++		if !pinned || matched.SpecialRules != "goconnect-proxy-addresses" ||
++			matched.DNSMode != C.DNSMapping || matched.Host == "" ||
++			!resolver.IsFakeIP(original.DstIP) || !matched.DstIP.Is4() ||
++			!matched.DstIP.IsGlobalUnicast() || matched.DstIP.IsPrivate() || resolver.IsFakeIP(matched.DstIP) {
++			return "", false
++		}
 +	}
 +
 +	// Adapter identity separates a new config from in-flight sessions. Include
 +	// the inbound listener, user, and process when known, even on the same port.
 +	return fmt.Sprintf("gc-exit|%p|%d|%q|%q|%s|%d|%d|%q|%q|%q|%d", proxy,
 +		matched.Type, matched.InName, matched.InUser, matched.InIP, matched.InPort,
-+		matched.Uid, matched.ProcessPath, matched.Process, source, matched.DstIP.BitLen())
++		matched.Uid, matched.ProcessPath, matched.Process, source, matched.DstIP.BitLen()), pinned && matched.DstIP.Is4()
 +}
 +
 +// The regular destination queue still owns sniffing and rule selection. Its
 +// packets join a single writer only once the exit is known. A busy socket must
 +// not retain every ICE candidate it has ever contacted.
-+func (s *packetSender) forwardGoConnectUDP(key string, route C.PacketSender, exit *goConnectUDPExit) {
++func (s *packetSender) forwardGoConnectUDP(key string, route C.PacketSender, exit *goConnectUDPExit, target netip.AddrPort) {
 +	defer func() {
 +		route.Close()
 +		natTable.Delete(key)
@@ -1005,17 +1048,63 @@
 +			idle.Reset(remaining)
 +		case packet := <-s.ch:
 +			last = time.Now()
++			if packet.Metadata().AddrPort() != target {
++				packet = &goConnectPinnedPacket{PacketAdapter: packet, target: target}
++			}
 +			exit.Send(packet)
 +		}
 +	}
 +}
 +
-+// Only unmodified literal IPs enter this queue. No per-peer address translation
-+// or second DNS lookup is needed. The peer address on each reply is preserved.
++type goConnectPinnedPacket struct {
++	C.PacketAdapter
++	target netip.AddrPort
++}
++
++// Retain the reverse mapping until this association closes. A late reply
++// cannot be relabelled as a new name with the same real address and port.
++const goConnectMaxPeers = 512
++
 +type goConnectUDPExit struct {
 +	*packetSender
 +	// Retain the exact adapter for the lifetime of its pointer-based key.
-+	adapter C.Proxy
++	adapter     C.Proxy
++	literalOnly bool
++	peerMu      sync.RWMutex
++	peers       map[netip.AddrPort]netip.AddrPort
++}
++
++// Two fake names or a name and a literal may resolve to the same endpoint.
++// If return traffic would be ambiguous, keep a separate destination socket.
++func (s *goConnectUDPExit) claimPeer(wire, application netip.AddrPort) bool {
++	if s.literalOnly {
++		return wire == application
++	}
++	s.peerMu.Lock()
++	defer s.peerMu.Unlock()
++	if prior, ok := s.peers[wire]; ok {
++		return prior == application
++	}
++	if len(s.peers) >= goConnectMaxPeers {
++		return false
++	}
++	if s.peers == nil {
++		s.peers = make(map[netip.AddrPort]netip.AddrPort)
++	}
++	s.peers[wire] = application
++	return true
++}
++
++func (s *goConnectUDPExit) restorePeer(wire netip.AddrPort) netip.AddrPort {
++	if s.literalOnly {
++		return wire
++	}
++	s.peerMu.RLock()
++	defer s.peerMu.RUnlock()
++	if source, ok := s.peers[wire]; ok {
++		return source
++	}
++	return wire
 +}
 +
 +func (s *goConnectUDPExit) Process(pc C.PacketConn, writer C.WriteBackProxy) {
@@ -1025,7 +1114,11 @@
 +			return
 +		case p := <-s.ch:
 +			writer.UpdateWriteBack(p)
-+			_ = handleUDPToRemote(p, pc, p.Metadata().UDPAddr())
++			addr := p.Metadata().UDPAddr()
++			if mapping, ok := p.(*goConnectPinnedPacket); ok {
++				addr = net.UDPAddrFromAddrPort(mapping.target)
++			}
++			_ = handleUDPToRemote(p, pc, addr)
 +			p.Drop()
 +		}
 +	}
@@ -1034,7 +1127,7 @@
 +func (*goConnectUDPExit) RestoreReadFrom(addr netip.Addr) netip.Addr { return addr }
 --- /dev/null
 +++ b/tunnel/goconnect_udp_test.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,132 @@
 +package tunnel
 +
 +import (
@@ -1056,22 +1149,29 @@
 +func TestGoConnectUDPSharedExit(t *testing.T) {
 +	old := subRules
 +	defer func() { subRules = old }()
++	keyFor := func(source string, original, matched *C.Metadata, proxy C.Proxy) string {
++		key, translate := goConnectUDPExitKey(source, original, matched, proxy)
++		if translate {
++			t.Fatal("ordinary literal route enabled reverse mapping")
++		}
++		return key
++	}
 +	const src = "192.0.2.3:40200"
 +	p := &gcTestProxy{label: "GoConnect", kind: C.Socks5}
 +	a := &C.Metadata{Type: C.TUN, NetWork: C.UDP, DstIP: netip.MustParseAddr("198.51.100.4"), DstPort: 19302, ProcessPath: "/test/one", Uid: 501, InName: "capture"}
 +	subRules = map[string][]C.Rule{"goconnect-udp-destinations": nil}
-+	if goConnectUDPExitKey(src, a, a, p) != "" {
++	if keyFor(src, a, a, p) != "" {
 +		t.Fatal("legacy destination key opted in")
 +	}
 +	subRules["goconnect-udp-shared-exit"] = nil
-+	key := goConnectUDPExitKey(src, a, a, p)
++	key := keyFor(src, a, a, p)
 +	b := a.Clone()
 +	b.DstIP = netip.MustParseAddr("203.0.113.10")
 +	b.DstPort = 39722
-+	if key == "" || key != goConnectUDPExitKey(src, b, b, p) || goConnectUDPKey(src, a) == goConnectUDPKey(src, b) {
++	if key == "" || key != keyFor(src, b, b, p) || goConnectUDPKey(src, a) == goConnectUDPKey(src, b) {
 +		t.Fatal("expected separate decisions with a common primary exit")
 +	}
-+	if goConnectUDPExitKey("192.0.2.3:40201", a, a, p) == key {
++	if keyFor("192.0.2.3:40201", a, a, p) == key {
 +		t.Fatal("other socket shared")
 +	}
 +	for _, change := range []func(*C.Metadata){
@@ -1080,12 +1180,12 @@
 +		func(m *C.Metadata) { m.DstIP = netip.MustParseAddr("2001:db8::7") }} {
 +		m := a.Clone()
 +		change(m)
-+		if goConnectUDPExitKey(src, m, m, p) == key {
++		if keyFor(src, m, m, p) == key {
 +			t.Fatal("different source context or address family shared")
 +		}
 +	}
 +	for _, x := range []*gcTestProxy{{label: "GoConnect", kind: C.Socks5}, {label: "GoConnect", kind: C.Direct}, {label: "CompanyGate", kind: C.Socks5}, {label: "OriginalNetwork", kind: C.Socks5}, {label: "REJECT", kind: C.Reject}} {
-+		if goConnectUDPExitKey(src, a, a, x) == key {
++		if keyFor(src, a, a, x) == key {
 +			t.Fatal("other exit shared", x.label)
 +		}
 +	}
@@ -1095,7 +1195,7 @@
 +		func(m *C.Metadata) { m.NetWork = C.TCP }, func(m *C.Metadata) { m.Type = C.TPROXY }} {
 +		m := a.Clone()
 +		change(m)
-+		if goConnectUDPExitKey(src, a, m, p) != "" {
++		if keyFor(src, a, m, p) != "" {
 +			t.Fatal("non-literal or special route shared")
 +		}
 +	}
@@ -1106,7 +1206,7 @@
 +	key := "gc-route-unit"
 +	natTable.GetOrCreate(key, func() C.PacketSender { return s })
 +	done := make(chan struct{})
-+	go func() { defer close(done); s.forwardGoConnectUDP(key, s, group) }()
++	go func() { defer close(done); s.forwardGoConnectUDP(key, s, group, netip.AddrPort{}) }()
 +	group.Close()
 +	select {
 +	case <-done:
@@ -1118,6 +1218,146 @@
 +	defer next.Close()
 +	if loaded || s.ctx.Err() == nil {
 +		t.Fatal("stale UDP destination after exit closed")
++	}
++}
++
++func TestGoConnectLiteralOnlyExitDoesNotTrackPeers(t *testing.T) {
++	s := &goConnectUDPExit{packetSender: newPacketSender(), literalOnly: true}
++	defer s.Close()
++	host := netip.MustParseAddr("203.0.113.12")
++	for i := 1; i <= goConnectMaxPeers+1; i++ {
++		addr := netip.AddrPortFrom(host, uint16(i))
++		if !s.claimPeer(addr, addr) || s.restorePeer(addr) != addr || s.peers != nil {
++			t.Fatal("unmodified destination consumed translation state")
++		}
++	}
++	if s.claimPeer(netip.AddrPortFrom(host, 3478), netip.MustParseAddrPort("198.18.0.1:3478")) {
++		t.Fatal("unmarked exit accepted translated discovery")
++	}
++}
++
++func TestGoConnectUDPReturnMappingByEndpoint(t *testing.T) {
++	s := &goConnectUDPExit{packetSender: newPacketSender()}
++	defer s.Close()
++	discovery := netip.MustParseAddrPort("203.0.113.8:3478")
++	peer := netip.MustParseAddrPort("203.0.113.8:50000")
++	mapping := netip.MustParseAddrPort("198.18.0.9:3478")
++	other := netip.MustParseAddrPort("198.18.0.10:3478")
++	if !s.claimPeer(discovery, mapping) || !s.claimPeer(peer, peer) || !s.claimPeer(discovery, mapping) {
++		t.Fatal("distinct endpoints lost their shared exit")
++	}
++	if s.claimPeer(discovery, other) || s.claimPeer(discovery, discovery) {
++		t.Fatal("an ambiguous reply was allowed to overwrite an existing origin")
++	}
++	if s.restorePeer(discovery) != mapping || s.restorePeer(peer) != peer || s.restorePeer(other) != other {
++		t.Fatal("peer reply restored the wrong address or port")
++	}
++	for i := 1; i < goConnectMaxPeers; i++ {
++		a := netip.AddrPortFrom(peer.Addr(), uint16(i))
++		s.claimPeer(a, a)
++	}
++	if s.claimPeer(other, other) || len(s.peers) != goConnectMaxPeers || !s.claimPeer(discovery, mapping) {
++		t.Fatal("unbounded table or existing mapping displaced")
++	}
++}
+--- a/adapter/outbound/socks5.go
++++ b/adapter/outbound/socks5.go
+@@ -29,6 +29,7 @@
+ 
+ type Socks5Option struct {
+ 	BasicOption
++	GoConnectUDP   bool   `proxy:"goconnect-loopback-udp,omitempty"`
+ 	Name           string `proxy:"name"`
+ 	Server         string `proxy:"server"`
+ 	Port           int    `proxy:"port"`
+@@ -139,7 +140,11 @@
+ 		bindUDPAddr.IP = serverAddr.IP
+ 	}
+ 
+-	pc, err := ss.dialer.ListenPacket(ctx, "udp", "", bindUDPAddr.AddrPort())
++	network, local, err := ss.goConnectUDPBind(bindUDPAddr)
++	if err != nil {
++		return nil, err
++	}
++	pc, err := ss.dialer.ListenPacket(ctx, network, local, bindUDPAddr.AddrPort())
+ 	if err != nil {
+ 		return
+ 	}
+@@ -153,6 +158,26 @@
+ 	}()
+ 
+ 	return NewPacketConn(&socksPacketConn{PacketConn: pc, rAddr: bindUDPAddr, tcpConn: c}, ss), nil
++}
++
++// On Darwin a wildcard IPv6 socket can be assigned a port already held
++// by an IPv4-only loopback listener. The request reaches the local relay,
++// but the reply goes to that unrelated listener. Scope only the local hop,
++// irrespective of the address family inside the SOCKS datagram.
++func (ss *Socks5) goConnectUDPBind(relay *net.UDPAddr) (string, string, error) {
++	local := ss.option.Server == "127.0.0.1" && relay != nil &&
++		relay.IP.Equal(net.IPv4(127, 0, 0, 1)) && relay.Port > 0
++	if ss.option.GoConnectUDP {
++		if !local || ss.user != "goconnect" || ss.pass == "" {
++			return "", "", errors.New("GoConnect requires its authenticated loopback UDP relay")
++		}
++	} else if !local {
++		return "udp", "", nil
++	}
++	// A user-selected localhost SOCKS5 node may introduce a second
++	// loopback hop. It has the same address-family constraint, but uses
++	// the user's own authentication and may advertise a remote relay.
++	return "udp4", "127.0.0.1:0", nil
+ }
+ 
+ // ProxyInfo implements C.ProxyAdapter
+--- /dev/null
++++ b/adapter/outbound/go_connect_socks_test.go
+@@ -0,0 +1,47 @@
++package outbound
++
++import (
++	"net"
++	"testing"
++)
++
++func TestGoConnectLoopbackUDPFamily(t *testing.T) {
++	opt := &Socks5Option{Server: "127.0.0.1"}
++	ss := &Socks5{option: opt, user: "goconnect", pass: "fixture"}
++	relay := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22000}
++	ss.user = "local-user"
++	if family, local, err := ss.goConnectUDPBind(relay); err != nil || family != "udp4" || local != "127.0.0.1:0" {
++		t.Fatal("second loopback SOCKS hop used wildcard UDP", family, local, err)
++	}
++	remote := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 1), Port: 22000}
++	if family, local, err := ss.goConnectUDPBind(remote); err != nil || family != "udp" || local != "" {
++		t.Fatal("remote SOCKS relay changed")
++	}
++	opt.Server = "203.0.113.1"
++	if family, local, err := ss.goConnectUDPBind(relay); err != nil || family != "udp" || local != "" {
++		t.Fatal("remote control channel changed")
++	}
++	opt.Server = "127.0.0.1"
++	opt.GoConnectUDP = true
++	if _, _, err := ss.goConnectUDPBind(relay); err == nil {
++		t.Fatal("wrong internal username accepted")
++	}
++	ss.user = "goconnect"
++	if family, local, err := ss.goConnectUDPBind(relay); err != nil || family != "udp4" || local != "127.0.0.1:0" {
++		t.Fatal("local UDP relay has an ambiguous family", family, local, err)
++	}
++	for _, invalid := range []*net.UDPAddr{nil, {IP: net.IPv6loopback, Port: 22000}, {IP: net.IPv4(127, 0, 0, 1)}, {IP: net.IPv4(203, 0, 113, 1), Port: 22000}} {
++		if _, _, err := ss.goConnectUDPBind(invalid); err == nil {
++			t.Fatal("invalid local endpoint accepted")
++		}
++	}
++	ss.pass = ""
++	if _, _, err := ss.goConnectUDPBind(relay); err == nil {
++		t.Fatal("unauthenticated adapter accepted")
++	}
++	ss.pass = "fixture"
++	opt.Server = "203.0.113.1"
++	if _, _, err := ss.goConnectUDPBind(relay); err == nil {
++		t.Fatal("remote control channel accepted")
 +	}
 +}
 --- a/adapter/outbound/vless.go
@@ -1396,5 +1636,100 @@
 +	metadata := &C.Metadata{DstIP: netip.MustParseAddr("2001:db8::42")}
 +	if err := NewDirect().ResolveUDP(context.Background(), metadata); err != nil {
 +		t.Fatal("dual-stack direct lost native IPv6", err)
++	}
++}
+--- a/config/config.go
++++ b/config/config.go
+@@ -282,7 +282,7 @@
+ 	MTU        uint32 `yaml:"mtu" json:"mtu,omitempty"`
+ 	GSO        bool   `yaml:"gso" json:"gso,omitempty"`
+ 	GSOMaxSize uint32 `yaml:"gso-max-size" json:"gso-max-size,omitempty"`
+-	//Inet4Address           []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
++	Inet4Address                          []netip.Prefix `yaml:"inet4-address" json:"inet4-address,omitempty"`
+ 	Inet6Address                          []netip.Prefix `yaml:"inet6-address" json:"inet6-address,omitempty"`
+ 	IPRoute2TableIndex                    int            `yaml:"iproute2-table-index" json:"iproute2-table-index,omitempty"`
+ 	IPRoute2RuleIndex                     int            `yaml:"iproute2-rule-index" json:"iproute2-rule-index,omitempty"`
+@@ -1690,6 +1690,21 @@
+ 		tunAddressPrefix = netip.MustParsePrefix("198.18.0.1/16")
+ 	}
+ 	tunAddressPrefix = netip.PrefixFrom(tunAddressPrefix.Addr(), 30)
++	// GoConnect checks the tunnel and DNS pool against different network
++	// reservations. Never derive a supplied tunnel address from the pool.
++	if rawTun.Inet4Address != nil {
++		if len(rawTun.Inet4Address) != 1 {
++			return errors.New("expected one explicit TUN IPv4 address")
++		}
++		p := rawTun.Inet4Address[0]
++		if !p.Addr().Is4() || p.Bits() != 30 || p.Addr() != p.Masked().Addr().Next() {
++			return errors.New("invalid TUN IPv4 address")
++		}
++		if dns.EnhancedMode == C.DNSFakeIP && dns.FakeIPRange.Overlaps(p) {
++			return errors.New("TUN IPv4 address overlaps the DNS mapping pool")
++		}
++		tunAddressPrefix = p
++	}
+ 
+ 	general.Tun = LC.Tun{
+ 		Enable:              rawTun.Enable,
+--- /dev/null
++++ b/hub/executor/goconnect_tun_test.go
+@@ -0,0 +1,59 @@
++package executor
++
++import (
++	"fmt"
++	"net/netip"
++	"testing"
++
++	"github.com/metacubex/mihomo/config"
++)
++
++// Parse the JSON emitted by GoConnect without applying it or opening a device.
++func TestGoConnectTunnelIndependentOfDNS(t *testing.T) {
++	t.Setenv("SKIP_SYSTEM_IPV6_CHECK", "1")
++	const address = "198.19.253.1/30"
++	for _, pool := range []string{"", "198.18.0.1/16", "198.19.0.1/17", "198.19.128.1/18", "198.19.192.1/19"} {
++		t.Run("pool-"+pool, func(t *testing.T) {
++			dns := "{}"
++			if pool != "" {
++				dns = fmt.Sprintf(`{"enable":true,"nameserver":["127.0.0.1"],"enhanced-mode":"fake-ip","fake-ip-range":%q,"fake-ip-range6":""}`, pool)
++			}
++			data := fmt.Sprintf(`{"ipv6":true,"tun":{"enable":true,"device":"utun99","inet4-address":[%q],"inet6-address":["fdfe:dcba:9875::1/126"]},"dns":%s}`, address, dns)
++			cfg, err := config.Parse([]byte(data))
++			if err != nil {
++				t.Fatal(err)
++			}
++			tun := cfg.General.Tun
++			if len(tun.Inet4Address) != 1 || tun.Inet4Address[0].String() != address {
++				t.Fatalf("TUN %v, want %s", tun.Inet4Address, address)
++			}
++			if len(tun.Inet6Address) != 1 || tun.Inet6Address[0].String() != "fdfe:dcba:9875::1/126" {
++				t.Fatal("lost tunnel IPv6")
++			}
++			if pool != "" && (cfg.DNS.FakeIPRange.String() != pool || cfg.DNS.FakeIPPool == nil || cfg.DNS.FakeIPRange.Overlaps(tun.Inet4Address[0])) {
++				t.Fatal("DNS allocation changed or covers TUN")
++			}
++		})
++	}
++}
++
++func TestGoConnectExplicitTunnelBoundaries(t *testing.T) {
++	for _, bad := range []string{`[]`, `["::1/126"]`, `["198.19.253.1/24"]`, `["198.19.253.0/30"]`, `["198.18.0.1/30"]`, `["198.19.253.1/30","198.19.254.1/30"]`} {
++		input := fmt.Sprintf(`{"tun":{"enable":true,"inet4-address":%s},"dns":{"enable":true,"nameserver":["127.0.0.1"],"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16"}}`, bad)
++		if _, err := config.Parse([]byte(input)); err == nil {
++			t.Errorf("unsafe explicit TUN address accepted: %s", bad)
++		}
++	}
++	for _, fixture := range []struct{ body, expected string }{
++		{`{"tun":{"enable":true},"dns":{"fake-ip-range":"198.19.0.1/17"}}`, "198.19.0.1/30"},
++		{`{"tun":{"enable":true,"inet4-address":["198.19.254.1/30"]},"dns":{"enable":false,"fake-ip-range":"198.19.254.1/30"}}`, "198.19.254.1/30"},
++	} {
++		cfg, err := config.Parse([]byte(fixture.body))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if a := cfg.General.Tun.Inet4Address; len(a) != 1 || a[0] != netip.MustParsePrefix(fixture.expected) {
++			t.Errorf("unexpected TUN %v", a)
++		}
 +	}
 +}

@@ -28,10 +28,15 @@ func TestSubscriptionIPv6NodeAndLease(t *testing.T) {
 		if authenticated {
 			name = "authenticated"
 		}
-		t.Run(name, func(t *testing.T) { testSubscriptionIPv6NodeAndLease(t, authenticated) })
+		t.Run(name, func(t *testing.T) { testSubscriptionIPv6NodeAndLease(t, authenticated, false) })
 	}
 }
-func testSubscriptionIPv6NodeAndLease(t *testing.T, authenticated bool) {
+
+func TestLocalProxySubscriptionBackend(t *testing.T) {
+	testSubscriptionIPv6NodeAndLease(t, true, true)
+}
+
+func testSubscriptionIPv6NodeAndLease(t *testing.T, authenticated, localOnly bool) {
 	runtime := os.Getenv("GOCONNECT_TEST_RUNTIME")
 	if runtime == "" {
 		t.Skip("packaged runtime required")
@@ -107,7 +112,7 @@ func testSubscriptionIPv6NodeAndLease(t *testing.T, authenticated bool) {
 		config["username"] = "isolated-user"
 		config["password"] = "isolated-password"
 	}
-	if err = json.NewEncoder(input).Encode(map[string]any{"node": node, "token": token}); err != nil {
+	if err = json.NewEncoder(input).Encode(map[string]any{"node": node, "token": token, "localProxyOnly": localOnly}); err != nil {
 		t.Fatal(err)
 	}
 	events := make(chan map[string]any, 16)
@@ -134,7 +139,36 @@ func testSubscriptionIPv6NodeAndLease(t *testing.T, authenticated bool) {
 		t.Fatal("IPv6 node was rejected", event)
 	}
 	endpoint := fmt.Sprintf("127.0.0.1:%d", int(event["port"].(float64)))
-	socks, err := proxy.SOCKS5("tcp", endpoint, &proxy.Auth{User: "goconnect", Password: token}, &net.Dialer{Timeout: 5 * time.Second})
+	if localOnly {
+		udp, err := net.ListenPacket("udp4", endpoint)
+		if err != nil {
+			t.Fatal("local-only backend must not listen for datagrams", err)
+		}
+		udp.Close()
+		for _, credentials := range []*proxy.Auth{nil, {User: "goconnect", Password: strings.Repeat("x", 32)}} {
+			rejected, err := proxy.SOCKS5("tcp", endpoint, credentials, &net.Dialer{Timeout: 2 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if conn, err := rejected.Dial("tcp", "192.0.2.1:80"); err == nil {
+				conn.Close()
+				t.Fatal("subscription backend accepted invalid login")
+			}
+		}
+	}
+	password := token
+	if localOnly {
+		password = strings.Repeat("local-only-test-", 3)
+		backend := endpoint
+		request := map[string]any{"password": password, "port": int(event["port"].(float64)), "token": token}
+		front, stop := startExplicitProxy(t, runtime, request, []byte("+.direct.example.invalid\n"))
+		defer stop()
+		if backend == front {
+			t.Fatal("same backend and ingress address")
+		}
+		endpoint = front
+	}
+	socks, err := proxy.SOCKS5("tcp", endpoint, &proxy.Auth{User: "goconnect", Password: password}, &net.Dialer{Timeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

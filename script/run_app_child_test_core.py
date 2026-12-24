@@ -10,23 +10,23 @@ import shutil
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
 
 TEAM = 'RX44JC39GB'
 
-def loopback_upstream(value):
+def loopback_upstream(value, *, listener=False):
     if not isinstance(value, str):
         return False
-    value = value.split('#', 1)[0]
-    parsed = urlsplit(value if '://' in value else '//' + value)
-    return parsed.hostname == '127.0.0.1' and (parsed.port is None or 1024 < parsed.port <= 65535)
+    prefix = '' if listener else r'(?:(?:udp|tcp)://)?'
+    match = re.fullmatch(prefix + r'127\.0\.0\.1:([0-9]{1,5})', value)
+    return bool(match and 1024 < int(match[1]) <= 65535)
 
 def validate_config(original):
     cfg = json.loads(json.dumps(original))
     if cfg.get('tun', {}).get('enable') is not False:
         raise ValueError('Native test requires TUN explicitly disabled')
-    if cfg.get('redir-port') or cfg.get('tproxy-port'):
-        raise ValueError('Transparent listeners are forbidden')
+    if any(cfg['tun'].get(key) for key in ('auto-route', 'auto-detect-interface', 'dns-hijack')):
+        raise ValueError('The fixture must not intercept system traffic')
+    cfg['tun'] = {'enable': False}
     for key in ['port', 'socks-port', 'mixed-port']:
         value = cfg.get(key, 0)
         if value and not 1024 < value <= 65535:
@@ -47,9 +47,11 @@ def validate_config(original):
     if not cfg.get('proxies'):
         raise ValueError('Fixture egress is required')
     dns = cfg.get('dns', {})
-    if not loopback_upstream(dns.get('listen')):
+    if not loopback_upstream(dns.get('listen'), listener=True):
         raise ValueError('DNS listener must be loopback and unprivileged')
-    for key in ['nameserver', 'direct-nameserver', 'proxy-server-nameserver', 'fallback']:
+    if not dns.get('nameserver'):
+        raise ValueError('A loopback DNS fixture is required')
+    for key in ['nameserver', 'default-nameserver', 'direct-nameserver', 'proxy-server-nameserver', 'fallback']:
         if any(not loopback_upstream(value) for value in dns.get(key, [])):
             raise ValueError('Only loopback DNS fixtures are allowed')
     for values in dns.get('nameserver-policy', {}).values():
@@ -57,11 +59,16 @@ def validate_config(original):
             values = [values]
         if any(not loopback_upstream(value) for value in values):
             raise ValueError('Non-loopback policy DNS is forbidden')
-    dns['default-nameserver'] = ['127.0.0.1']
+    dns.setdefault('default-nameserver', dns['nameserver'])
     for key in ['external-controller', 'external-controller-tls', 'external-controller-unix',
                 'external-controller-pipe', 'external-ui', 'external-ui-url', 'secret', 'listeners',
                 'rule-providers', 'proxy-providers']:
         cfg.pop(key, None)
+    allowed = {'tun', 'proxies', 'rules', 'sub-rules', 'dns', 'hosts', 'log-level', 'profile',
+               'socks-port', 'mixed-port', 'port', 'allow-lan', 'bind-address', 'geo-auto-update',
+               'mode', 'ipv6', 'sniffer', 'find-process-mode'}
+    if set(cfg) - allowed:
+        raise ValueError('Unexpected native fixture options')
     cfg.update({'mode': 'rule', 'allow-lan': False, 'bind-address': '127.0.0.1',
                 'geo-auto-update': False, 'profile': {'store-selected': False, 'store-fake-ip': False}})
     return cfg
@@ -100,7 +107,9 @@ def main():
         binary.chmod(0o700)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(binary)], check=True)
         identity = subprocess.run(['/usr/bin/codesign', '-d', '--verbose=4', str(binary)], capture_output=True, text=True, check=True)
-        if 'TeamIdentifier=' + TEAM not in identity.stderr:
+        if ('TeamIdentifier=' + TEAM not in identity.stderr.splitlines()
+                or 'Identifier=mihomo' not in identity.stderr.splitlines()
+                or '(runtime)' not in identity.stderr):
             raise ValueError('Unexpected candidate signing team')
         config = job / 'config.json'
         config.write_text(json.dumps(cfg))
@@ -118,6 +127,8 @@ def main():
             except OSError:
                 break
             time.sleep(0.1)
+        else:
+            raise RuntimeError('Test core stopped early or exceeded its lease')
     finally:
         if child is not None and child.poll() is None:
             child.terminate()

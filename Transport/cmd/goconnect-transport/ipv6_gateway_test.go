@@ -10,20 +10,45 @@ import (
 )
 
 func TestSubscriptionIPv6OnlyAndDualStackSelection(t *testing.T) {
+	ipv4 := func() (originalNetwork, error) { return originalNetwork{Interface: "en0", Gateway: "192.0.2.1"}, nil }
 	for _, tc := range []struct {
 		ips  []net.IP
 		want string
 	}{
 		{[]net.IP{net.ParseIP("2001:db8::20")}, "2001:db8::20"},
 		{[]net.IP{net.ParseIP("2001:db8::20"), net.ParseIP("192.0.2.20")}, "192.0.2.20"},
+		{[]net.IP{net.IPv4zero, net.ParseIP("192.0.2.21")}, "192.0.2.21"},
+		{[]net.IP{net.ParseIP("224.0.0.1"), net.ParseIP("169.254.1.1"), net.ParseIP("2001:db8::20")}, "2001:db8::20"},
+		{[]net.IP{net.IPv4bcast, net.ParseIP("10.1.2.3")}, "10.1.2.3"},
+		{[]net.IP{net.IPv6loopback}, "::1"},
 	} {
-		got, err := subscriptionGateway(tc.ips)
+		got, err := subscriptionGateway(tc.ips, ipv4)
 		if err != nil || got != tc.want {
 			t.Fatal(got, err)
 		}
 	}
-	if _, err := subscriptionGateway([]net.IP{nil, net.ParseIP("::"), net.ParseIP("fe80::1")}); err == nil {
+	if _, err := subscriptionGateway([]net.IP{nil, net.ParseIP("::"), net.ParseIP("fe80::1"), net.IPv4zero, net.IPv4bcast, net.ParseIP("ff02::1")}, ipv4); err == nil {
 		t.Fatal("accepted unusable node")
+	}
+}
+
+func TestSubscriptionGatewayFollowsAvailablePhysicalFamily(t *testing.T) {
+	ips := []net.IP{net.ParseIP("192.0.2.3"), net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2")}
+	for _, tc := range []struct {
+		hop  string
+		err  error
+		want string
+	}{
+		{"fe80::1%en1", nil, "2001:db8::1"},
+		{"192.0.2.1", nil, "192.0.2.3"},
+		{"", errNoScopedPhysicalNetwork, "192.0.2.3"},
+	} {
+		got, err := subscriptionGateway(ips, func() (originalNetwork, error) {
+			return originalNetwork{Interface: "en1", Gateway: tc.hop}, tc.err
+		})
+		if err != nil || got != tc.want {
+			t.Errorf("gateway with physical hop %q = %s, %v, want %s", tc.hop, got, err, tc.want)
+		}
 	}
 }
 

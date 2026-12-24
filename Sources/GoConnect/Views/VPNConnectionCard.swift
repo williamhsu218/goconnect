@@ -15,7 +15,7 @@ struct VPNConnectionCard: View {
     }
 
     private var canStart: Bool {
-        store.localReady && store.configurationReadable && !store.recoveryRequired && (!Product.isNetworkTestApp || store.networkService.testHostAvailable)
+        store.routingDraft == nil && store.localReady && store.configurationReadable && !store.recoveryRequired && (!Product.isNetworkTestApp || store.networkService.testHostAvailable)
     }
 
     private var metricsActive: Bool { state == .connected || (state == .diagnostic && store.phase == "testing") }
@@ -26,7 +26,7 @@ struct VPNConnectionCard: View {
         store.trafficAvailable && store.trafficUpdatedAt.map { currentTime.timeIntervalSince($0) < 5 } == true
     }
     private var isProxyLine: Bool { store.configuration.activeConnection.subscription != nil }
-    private var lineLocked: Bool { store.busy || state.isOn }
+    private var lineLocked: Bool { store.busy || state.isOn || store.routingDraft != nil }
     private var lineName: String { store.configuration.activeConnection.displayName }
 
     private var degraded: Bool { state == .connected && store.pathHealth?.state == "degraded" }
@@ -141,10 +141,12 @@ struct VPNConnectionCard: View {
                                 ProgressView().controlSize(.small)
                             }
                         }
-                        Text(store.accessTitle)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("分流模式：\(store.accessTitle)")
+                        if !store.localProxyOnly {
+                            Text(store.accessTitle)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("分流模式：\(store.accessTitle)")
+                        }
                         if let stateExplanation {
                             Text(stateExplanation)
                                 .font(.callout)
@@ -154,6 +156,9 @@ struct VPNConnectionCard: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
+                    if store.localProxyOnly && state != .diagnostic {
+                        LocalProxyControls(store: store)
+                    }
                     if hasSession { sessionMetrics }
                     if state == .cleanupPending && !store.recoveryRequired {
                         Button(store.cleanupChecking ? "正在检测…" : "重新检测恢复", systemImage: "arrow.clockwise") {
@@ -175,6 +180,9 @@ struct VPNConnectionCard: View {
             Surface {
                 VStack(alignment: .leading, spacing: 10) {
                     lineRow
+                    ConnectionModePicker(localProxyOnly: Binding(get: { store.localProxyOnly }, set: store.setLocalProxyOnly))
+                        .disabled(!store.canChangeProxyMode)
+                    if isProxyLine { nodeRow }
                     Divider()
                     connectionDetails
                 }
@@ -219,7 +227,7 @@ struct VPNConnectionCard: View {
     }
 
     private var powerButton: some View {
-        let actionTitle = state.isOn ? "断开主线路" : "连接主线路"
+        let actionTitle = store.localProxyOnly ? (state.isOn ? "关闭本机代理" : "开启本机代理") : (state.isOn ? "断开主线路" : "连接主线路")
         return Button {
             store.setConnectionEnabled(!state.isOn, source: .mainWindow)
         } label: {
@@ -245,7 +253,18 @@ struct VPNConnectionCard: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("当前线路").font(.caption).foregroundStyle(.secondary)
-                if lineLocked {
+                if store.canBeginRoutingDraft, store.routingDraft == nil, store.configuration.connections.count > 1 {
+                    Menu {
+                        ForEach(store.configuration.connections) { line in
+                            Button(line.displayName) { store.stageSavedLine(line.id) }
+                                .disabled(line.localProxyOnly || store.protectsCompanyProfile(line.id) || line.id == store.configuration.activeProfileID)
+                        }
+                    } label: {
+                        Text(lineName).font(.headline).lineLimit(1)
+                    }
+                    .accessibilityLabel("切换线路")
+                    .help("选择另一条线路，确认后重连")
+                } else if lineLocked {
                     Text(lineName)
                         .font(.headline)
                         .fixedSize(horizontal: false, vertical: true)
@@ -257,7 +276,7 @@ struct VPNConnectionCard: View {
                         .controlSize(.regular)
                 }
                 if let retained = store.activeRetainedSubscriptionNode {
-                    Label("节点「\(retained.name)」已从订阅移除，正使用保留配置", systemImage: "info.circle")
+                    Label("节点「\(retained.name)」已移除或新配置不受支持，正使用保留配置", systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -269,8 +288,29 @@ struct VPNConnectionCard: View {
                 store.beginEditingProfile(store.configuration.activeProfileID)
             }
             .appActionStyle()
+            .disabled(store.routingDraft != nil || store.switchInProgress)
             .fixedSize()
         }
+    }
+
+    private var nodeRow: some View {
+        let active = store.sessionSubscriptionNode?.name ?? store.configuration.activeConnection.subscription?.nodeName ?? "未选择"
+        return HStack(spacing: 10) {
+            Label(store.usingBackup ? "备用节点 · \(active)" : "节点 · \(active)", systemImage: "point.3.connected.trianglepath.dotted")
+                .lineLimit(1).truncationMode(.middle).help(active)
+            Spacer(minLength: 4)
+            Button("切换节点") { store.navigate(to: .subscriptions) }
+                .appInlineActionStyle()
+                .disabled(store.switchInProgress || (store.localProxyOnly && store.busy))
+            if !store.localProxyOnly {
+                Button(store.checkingBackup ? "检测备用节点…" : store.designatedBackup == nil ? "设置备用…" : "备用设置…") {
+                    store.showingBackupSettings = true
+                }
+                .appInlineActionStyle()
+                .disabled(!store.canConfigureBackup)
+            }
+        }
+        .font(.callout)
     }
 
     private var sessionMetrics: some View {
@@ -333,9 +373,9 @@ struct VPNConnectionCard: View {
     }
 
     private var publicIPValue: String {
-        guard hasSession else { return "连接后检测" }
+        guard hasSession else { return store.localProxyOnly ? "开启后手动检测" : "连接后检测" }
         if store.publicIPChecking { return "检测中…" }
-        return store.publicIP ?? (store.publicIPFailed ? "检测失败" : "待检测")
+        return store.publicIP ?? (store.publicIPFailed ? "检测失败" : (store.localProxyOnly ? "手动检测" : "待检测"))
     }
 
     private var connectionDetails: some View {

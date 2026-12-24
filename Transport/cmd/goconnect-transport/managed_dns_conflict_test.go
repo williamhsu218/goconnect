@@ -200,7 +200,10 @@ func TestTransparentFakeIPPreflightCannotEnterSessionStart(t *testing.T) {
 			err := withValidatedTransparentAddresses(r, space, func() ([]netip.Prefix, error) {
 				reads++
 				return space.interfaces, nil
-			}, func() ([]netip.Prefix, error) { return nil, nil }, func() error {
+			}, func() ([]netip.Prefix, error) {
+				// Reserve every alternative. The default is occupied by tc.
+				return []netip.Prefix{netip.MustParsePrefix("198.19.0.0/16")}, nil
+			}, func(routeRequest) error {
 				starts++ // Production places chooseDevice/core/routes/DNS here.
 				return nil
 			})
@@ -216,7 +219,7 @@ func TestTransparentFakeIPPreflightCannotEnterSessionStart(t *testing.T) {
 		want := errors.New("interface snapshot failed")
 		err := withValidatedTransparentAddresses(fakeIPConflictRequest(), transparentAddressSpace{}, func() ([]netip.Prefix, error) {
 			return nil, want
-		}, func() ([]netip.Prefix, error) { t.Fatal("read routes despite snapshot error"); return nil, nil }, func() error { t.Fatal("started despite snapshot error"); return nil })
+		}, func() ([]netip.Prefix, error) { t.Fatal("read routes despite snapshot error"); return nil, nil }, func(routeRequest) error { t.Fatal("started despite snapshot error"); return nil })
 		if !errors.Is(err, want) {
 			t.Fatal(err)
 		}
@@ -232,7 +235,7 @@ func TestTransparentFakeIPPreflightCannotEnterSessionStart(t *testing.T) {
 		starts, want := 0, errors.New("synthetic start result")
 		err := withValidatedTransparentAddresses(r, space, func() ([]netip.Prefix, error) {
 			return []netip.Prefix{netip.MustParsePrefix("192.168.1.2/24")}, nil
-		}, func() ([]netip.Prefix, error) { return nil, nil }, func() error { starts++; return want })
+		}, func() ([]netip.Prefix, error) { return nil, nil }, func(routeRequest) error { starts++; return want })
 		if !errors.Is(err, want) || starts != 1 {
 			t.Fatal("safe startup or its error was swallowed", err, starts)
 		}
@@ -283,8 +286,15 @@ func TestTransparentFakeIPExistingKernelRoutes(t *testing.T) {
 			}, func() ([]netip.Prefix, error) {
 				reads++
 				return transparentIPv4RoutePrefixes(table), nil
-			}, func() error { starts++; return nil })
-			if errors.Is(err, errManagedDNSFakeIPConflict) != tc.conflict || reads != 1 || (starts == 0) != tc.conflict {
+			}, func(selected routeRequest) error {
+				starts++
+				if changed := selected.fakeIPPool != managedDNSPools[0]; changed != tc.conflict {
+					t.Fatal("unexpected pool", selected.fakeIPPool)
+				}
+				return nil
+			})
+			exhausted := tc.name == "covering-prefix"
+			if errors.Is(err, errManagedDNSFakeIPConflict) != exhausted || reads != 1 || (starts == 0) != exhausted {
 				t.Fatal("wrong existing-route preflight result", err, reads, starts)
 			}
 		})
@@ -306,7 +316,7 @@ func TestTransparentFakeIPRouteDiscoveryFailureAndModeScope(t *testing.T) {
 			reads, starts, want := 0, 0, errors.New("route snapshot failed")
 			err := withValidatedTransparentAddresses(r, transparentAddressSpace{}, func() ([]netip.Prefix, error) {
 				return nil, nil
-			}, func() ([]netip.Prefix, error) { reads++; return nil, want }, func() error { starts++; return nil })
+			}, func() ([]netip.Prefix, error) { reads++; return nil, want }, func(routeRequest) error { starts++; return nil })
 			if mode == "whitelist" {
 				if !errors.Is(err, want) || starts != 0 || reads != 1 {
 					t.Fatal("failed route discovery entered new-session operations", err, reads, starts)
@@ -315,5 +325,68 @@ func TestTransparentFakeIPRouteDiscoveryFailureAndModeScope(t *testing.T) {
 				t.Fatal("inactive fake-IP mode gained a route discovery dependency", err, reads, starts)
 			}
 		})
+	}
+}
+
+func TestMappingPoolSelectionProtectsReservedDestinations(t *testing.T) {
+	for _, tc := range fakeIPReservedPathCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			r, space := fakeIPConflictRequest(), transparentAddressSpace{}
+			tc.set(&r, &space)
+			err := withValidatedTransparentAddresses(r, space, func() ([]netip.Prefix, error) { return space.interfaces, nil }, func() ([]netip.Prefix, error) { return nil, nil }, func(selected routeRequest) error {
+				if selected.fakeIPPool != managedDNSPools[1] || r.fakeIPPool.IsValid() {
+					t.Fatal("pool selection was not local to the new session", selected.fakeIPPool)
+				}
+				return validateTransparentAddresses(selected, space)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestLiveMappingPoolFallbackAndRematch(t *testing.T) {
+	var occupied []netip.Prefix
+	for _, candidate := range managedDNSPools {
+		for _, reserved := range []string{systemCaptureAddress + "/30", captureAddress + "/30"} {
+			if candidate.Overlaps(netip.MustParsePrefix(reserved)) {
+				t.Fatal("pool overlaps TUN", candidate)
+			}
+		}
+		if !reservedMappingAddress(candidate.Addr().Next()) || !netip.MustParsePrefix("198.18.0.0/15").Contains(candidate.Addr()) {
+			t.Fatal("unsafe mapping pool")
+		}
+		cache := "default link#42 UCSIg utun13\n" + candidate.Addr().String() + " link#42 UHWIig utun13\n"
+		if len(transparentIPv4RoutePrefixes(cache)) != 0 || len(tailscaleRoutePrefixes(cache, []string{"utun13"})) != 0 {
+			t.Fatal("cached gateway prevents reconnect", candidate)
+		}
+		for _, mode := range []string{modeWhitelist, modeGlobal} {
+			t.Run(candidate.String()+"/"+mode, func(t *testing.T) {
+				r := fakeIPConflictRequest()
+				r.RoutingMode, r.DirectAppDNS, r.AppPaths = mode, mode == modeGlobal, []string{"/Applications/PolicyRole.app"}
+				err := withValidatedTransparentAddresses(r, transparentAddressSpace{}, func() ([]netip.Prefix, error) { return nil, nil }, func() ([]netip.Prefix, error) { return occupied, nil }, func(selected routeRequest) error {
+					if selected.fakeIPPool != candidate {
+						t.Fatal("wrong pool", selected.fakeIPPool)
+					}
+					f := newAddressPolicyCore(t, mode, selected, nil, "192.0.2.41", "203.0.113.42")
+					address := f.query(t, "fallback.policy.example")
+					if !candidate.Contains(netip.MustParseAddr(address)) || f.native.queries.Load() != 0 || f.proxied.queries.Load() != 0 {
+						t.Fatal("incorrect mapping", address)
+					}
+					if body, err := f.request(f.listed, address); err != nil || body != "GoConnect" {
+						t.Fatal("proxy", body, err)
+					}
+					if body, err := f.requestUDP(t, f.unlisted, address); err != nil || body != "OriginalNetwork:policy-datagram" {
+						t.Fatal("direct", body, err)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		occupied = append(occupied, candidate.Masked())
 	}
 }

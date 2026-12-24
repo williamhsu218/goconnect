@@ -186,6 +186,7 @@ func (l *countedPolicyListener) Accept() (net.Conn, error) {
 }
 
 type addressPolicyCore struct {
+	child                 *nativeChildRun
 	primary               *countedPolicyListener
 	listed, unlisted, dns uint16
 	native, proxied       *addressPolicyDNS
@@ -198,11 +199,29 @@ type addressPolicyDialer struct {
 	seen     chan string
 }
 
+// The loopback recorder stands in for the wire endpoint. The real SOCKS
+// bridge encodes RemoteAddr in replies, so report the destination it dialed
+// and let the core perform the entire return translation.
+type addressPolicyUDPConn struct {
+	net.Conn
+	peer netip.AddrPort
+}
+
+func (c addressPolicyUDPConn) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(c.peer) }
+
 func (d *addressPolicyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	d.seen <- address
 	target := d.tcp
 	if network == "udp" {
-		target = d.udp
+		peer, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, d.udp)
+		if err != nil {
+			return nil, err
+		}
+		return addressPolicyUDPConn{Conn: conn, peer: peer}, nil
 	} else if address == d.dns {
 		target = d.dns
 	}
@@ -215,19 +234,19 @@ type addressPolicyOptions struct {
 	searchDomains           []string
 	proxyDNSOverSOCKS, dual bool
 	configure               func(map[string]any)
-	nativeProcesses         bool // Native process ownership; never substitute IN-PORT roles.
+	child                   *nativeChildRun // Keep native lookup in both child tests. Never substitute IN-PORT roles.
 }
 
 func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []localNetworkRoute, nativeIP, proxyIP string, options ...addressPolicyOptions) *addressPolicyCore {
 	t.Helper()
-	if os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
-		t.Skip("packaged runtime required")
-	}
-	f := &addressPolicyCore{native: newAddressPolicyDNS(t, nativeIP), proxied: newAddressPolicyDNS(t, proxyIP), seen: map[string]chan string{}}
 	var option addressPolicyOptions
 	if len(options) > 0 {
 		option = options[0]
 	}
+	if (option.child == nil || !option.child.sameProcess) && os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
+		t.Skip("packaged runtime required")
+	}
+	f := &addressPolicyCore{native: newAddressPolicyDNS(t, nativeIP), proxied: newAddressPolicyDNS(t, proxyIP), seen: map[string]chan string{}, child: option.child}
 	f.native.dual.Store(option.dual)
 	f.proxied.dual.Store(option.dual)
 	// DNS, SOCKS and mixed listeners use both protocols. Reserve them through
@@ -250,7 +269,7 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 	api := reserve()
 	r.RoutingMode = mode
 	r.Token = "address-policy-fixture"
-	if !option.nativeProcesses {
+	if option.child == nil {
 		r.AppPaths = []string{"/Applications/PolicyRole.app"}
 	}
 	r.managedDNS = &managedDNSPlan{port: f.dns, resolvers: []nativeResolver{{servers: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, port: f.native.port, searchDomains: option.searchDomains}}}
@@ -260,7 +279,7 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 	if option.proxyDNSOverSOCKS {
 		dns["nameserver"] = []string{fmt.Sprintf("tcp://127.0.0.1:%d#GoConnect", f.proxied.port)}
 	}
-	if mode == modeWhitelist {
+	if mode == modeWhitelist || (mode == modeGlobal && r.DirectAppDNS) {
 		dns["direct-nameserver"] = f.native.upstream()
 	} else {
 		dns["direct-nameserver"] = f.proxied.upstream()
@@ -302,7 +321,9 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 			listener = f.primary
 		}
 		go (&bridge.SOCKSServer{Token: r.Token, Dialer: dialer}).Serve(ctx, listener)
-		proxies = append(proxies, map[string]any{"name": name, "type": "socks5", "server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port, "username": "goconnect", "password": r.Token, "udp": true})
+		proxy := localSOCKSProxy(uint16(listener.Addr().(*net.TCPAddr).Port), r.Token)
+		proxy["name"] = name
+		proxies = append(proxies, proxy)
 	}
 	for _, p := range cfg["proxies"].([]map[string]any) {
 		if p["type"] == "rematch" {
@@ -313,11 +334,11 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 	cfg["socks-port"] = f.listed
 	cfg["mixed-port"] = f.unlisted
 	rules := cfg["rules"].([]string)
-	if option.nativeProcesses {
+	if option.child != nil || os.Getenv("GOCONNECT_CORE_TEST_TRACE") == "1" {
 		cfg["log-level"] = "debug"
 	}
 	for i, rule := range rules {
-		if option.nativeProcesses {
+		if option.child != nil {
 			break
 		}
 		if strings.HasPrefix(rule, "PROCESS-PATH-REGEX,") {
@@ -334,12 +355,16 @@ func newAddressPolicyCore(t *testing.T, mode string, r routeRequest, local []loc
 		option.configure(cfg)
 	}
 	releasePorts()
-	startManagedDNSCore(t, cfg, f.dns)
+	startManagedDNSFixture(t, cfg, f.dns, option.child)
 	return f
 }
 
 func (f *addressPolicyCore) query(t *testing.T, name string) string {
 	t.Helper()
+	if f.child != nil && f.child.sameProcess {
+		// Each child must query its own DNS cache after its embedded core starts.
+		return name
+	}
 	answer, err := queryManagedDNS(f.dns, name, "udp4")
 	if err != nil || len(answer.Answers) != 1 {
 		t.Fatal("DNS mapping failed", answer, err)
@@ -528,7 +553,8 @@ func (f *addressPolicyCore) requestUDPPorts(t *testing.T, port uint16, address s
 		}
 		n, err := packet.Read(buf)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("reply %d from %s:%d, %d associations, primary destinations %d, original destinations %d: %w", i,
+				netip.AddrFrom4([4]byte(frame[4:8])), binary.BigEndian.Uint16(frame[8:10]), f.primary.accepted.Load(), len(f.seen["GoConnect"]), len(f.seen["OriginalNetwork"]), err)
 		}
 		if n < 10 || buf[2] != 0 {
 			return "", fmt.Errorf("invalid UDP response")
@@ -541,6 +567,11 @@ func (f *addressPolicyCore) requestUDPPorts(t *testing.T, port uint16, address s
 		}
 		if n < offset {
 			return "", io.ErrUnexpectedEOF
+		}
+		source, valid := netip.AddrFromSlice(buf[4 : offset-2])
+		expected := netip.AddrFrom4([4]byte(frame[4:8]))
+		if !valid || source.Unmap() != expected || binary.BigEndian.Uint16(buf[offset-2:offset]) != binary.BigEndian.Uint16(frame[8:10]) {
+			return "", fmt.Errorf("wrong return endpoint %v:%d, want %v:%d", source, binary.BigEndian.Uint16(buf[offset-2:offset]), expected, binary.BigEndian.Uint16(frame[8:10]))
 		}
 		if body != "" && body != string(buf[offset:n]) {
 			return "", fmt.Errorf("UDP mapping changed mid-session")

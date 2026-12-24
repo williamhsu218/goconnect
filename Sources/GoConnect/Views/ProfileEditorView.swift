@@ -28,14 +28,16 @@ struct ProfileEditorView: View {
             Form {
                 if readOnly {
                     Section {
-                        Label("这条线路正在使用中，断开后可修改配置。", systemImage: "lock")
+                        Label(store.localProxyOnly ? "本机代理正在使用这条线路，请关闭后修改。" : "这条线路正在使用中。分流规则可在线编辑，其他配置请在断开后修改。", systemImage: "lock")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 credentialsSection
                 routingModeSection
-                companySubnetsSection
+                if !draft.connection.localProxyOnly { companySubnetsSection }
                 DomainRulesEditor(
+                    targetName: draft.connection.displayName,
+                    readSources: { DirectRuleSource.available(in: store.configuration, excluding: draft.id) },
                     readRules: { draft.connection.directDomains },
                     writeRules: { draft.connection.directDomains = $0 },
                     readOnly: readOnly
@@ -111,24 +113,33 @@ struct ProfileEditorView: View {
     private var routingModeSection: some View {
         let connection = store.configuration.connections.first { $0.id == draft.id } ?? draft.connection
         return Section("分流模式") {
-            Picker("应用分流", selection: $draft.connection.routingMode) {
-                ForEach(RoutingMode.allCases) { mode in Text(mode.title).tag(mode) }
-            }
-            .pickerStyle(.segmented).disabled(readOnly)
-            Text(draft.connection.routingMode.explanation).font(.callout).foregroundStyle(.secondary)
-            LabeledContent("代理应用与服务", value: "\(connection.applications.count) 个")
-            LabeledContent("直连 App / 服务", value: "\(connection.excludedApplications.count) 个")
-            if draft.id == store.configuration.activeProfileID {
-                Button("管理应用名单", systemImage: "arrow.up.forward") {
-                    store.navigate(to: draft.connection.routingMode == .global ? .exclusions : .applications)
-                }
-                .appInlineActionStyle()
+            ConnectionModePicker(localProxyOnly: $draft.connection.localProxyOnly).disabled(readOnly)
+            if draft.connection.localProxyOnly {
+                Text("只提供本机 HTTP / SOCKS5 代理。App 名单、公司副 VPN 和自动切换的设置会保留，切回 VPN 分流时生效。")
+                    .font(.callout).foregroundStyle(.secondary)
             } else {
-                Text(draft.isNew ? "保存并切换到此线路后可管理名单。" : "切换到此线路后可管理名单。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Picker("应用分流", selection: $draft.connection.routingMode) {
+                    ForEach(RoutingMode.allCases) { mode in Text(mode.title).tag(mode) }
+                }
+                .pickerStyle(.segmented).disabled(readOnly)
+                Text(draft.connection.routingMode.explanation).font(.callout).foregroundStyle(.secondary)
+                LabeledContent("代理应用与服务", value: "\(connection.applications.count) 个")
+                LabeledContent("直连 App / 服务", value: "\(connection.excludedApplications.count) 个")
+                if draft.connection.routingMode == .global {
+                    DirectAppDNSOption(enabled: $draft.connection.directAppDNS).disabled(readOnly)
+                }
+                if draft.id == store.configuration.activeProfileID {
+                    Button("管理应用名单", systemImage: "arrow.up.forward") {
+                        store.navigate(to: draft.connection.routingMode == .global ? .exclusions : .applications)
+                    }
+                    .appInlineActionStyle()
+                } else {
+                    Text(draft.isNew ? "保存并切换到此线路后可管理名单。" : "切换到此线路后可管理名单。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            if !connection.conflictingApplications.isEmpty {
+            if !draft.connection.localProxyOnly && !connection.conflictingApplications.isEmpty {
                 Label("直连名单优先：" + connection.conflictingApplications.map(\.name).joined(separator: "、"),
                       systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.primary)

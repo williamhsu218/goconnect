@@ -4,17 +4,19 @@ import GoConnectCore
 extension AppStore {
     var profileDraftHasChanges: Bool { profileDraft?.hasChanges == true || !draftPassword.isEmpty }
     var canSaveProfileDraft: Bool {
-        guard let profileDraft, configurationReadable else { return false }
+        guard let profileDraft, configurationReadable, !switchInProgress, routingDraft == nil else { return false }
         return (!busy || profileDraft.id != configuration.activeProfileID) && !protectsCompanyProfile(profileDraft.id)
     }
 
-    var canCreateProfile: Bool { configurationReadable && configuration.connections.count < 64 }
+    var canCreateProfile: Bool { configurationReadable && !switchInProgress && routingDraft == nil && configuration.connections.count < 64 }
 
     var directRulesReadOnlyReason: String? {
         if !configurationReadable { return "配置无法读取。请在诊断页查看配置文件。" }
         if updateOperationBlocked { return "正在准备安装更新，完成后可修改。" }
         if protectsCompanyProfile(configuration.activeProfileID) { return "公司副线路使用独立配置，请在公司连接设置中管理。" }
-        if busy { return "连接期间可查看，断开后可修改。" }
+        if !canWriteRouting { return canBeginRoutingDraft && routingDraft == nil
+            ? "连接期间可先编辑草稿，确认后会断开并重连。"
+            : "连接期间可查看，断开后可修改。" }
         return nil
     }
 
@@ -23,19 +25,18 @@ extension AppStore {
     }
 
     func saveDirectRules(_ rules: [DomainRule], for profileID: UUID) throws {
-        guard configuration.activeProfileID == profileID else { throw ConfigurationError.profileChanged }
+        guard routingEditorConfiguration.activeProfileID == profileID else { throw ConfigurationError.profileChanged }
         guard canEditActiveDirectRules else { throw CocoaError(.fileWriteNoPermission) }
         let validated = try DomainRule.validated(rules)
-        guard validated != configuration.directDomains else { return }
+        guard validated != routingEditorConfiguration.directDomains else { return }
 
-        var updated = configuration
+        var updated = routingEditorConfiguration
         updated.directDomains = validated
-        try file.save(updated)
-        configuration = updated
+        try writeRouting(updated)
     }
 
     func beginEditingProfile(_ id: UUID, preservingMessage: Bool = false) {
-        guard profileDraft == nil, let connection = configuration.connections.first(where: { $0.id == id }) else { return }
+        guard profileDraft == nil, !switchInProgress, routingDraft == nil, let connection = configuration.connections.first(where: { $0.id == id }) else { return }
         profileDraft = ConnectionDraft(editing: connection)
         draftPassword = ""
         profileEditorError = nil
@@ -99,7 +100,7 @@ extension AppStore {
     }
 
     func deleteProfile(_ id: UUID) {
-        guard configurationReadable, (!busy || id != configuration.activeProfileID),
+        guard configurationReadable, !switchInProgress, routingDraft == nil, (!busy || id != configuration.activeProfileID),
               !protectsCompanyProfile(id) else { return }
         do {
             var updated = configuration

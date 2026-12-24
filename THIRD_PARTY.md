@@ -7,7 +7,7 @@ The app bundle includes license texts and exact component versions under
 | Component | Source | License |
 | --- | --- | --- |
 | OpenConnect 9.21 | https://gitlab.com/openconnect/openconnect | LGPL 2.1 |
-| Mihomo 1.19.34 (v1.19.34-goconnect3) | https://github.com/MetaCubeX/mihomo | GPL 3.0 |
+| Mihomo 1.19.34 (v1.19.34-goconnect4) | https://github.com/MetaCubeX/mihomo | GPL 3.0 |
 | WireGuard Go netstack | https://git.zx2c4.com/wireguard-go | MIT |
 | gVisor | https://github.com/google/gvisor | Apache 2.0 |
 | Go supplemental libraries | https://go.googlesource.com | BSD 3-Clause |
@@ -68,11 +68,21 @@ The 1.0.16 capability version is `v1.19.30-goconnect2`; the v1.0.15 tag keeps
 its historical `goconnect1` source and recipe. The updated, pinned patch adds an
 opt-in process-instance rule for verified live App launch chains, using public
 Darwin libproc and Security APIs. It does not globally allow a TeamIdentifier,
-process name, interpreter or executable directory. The current release's
-matching component directory is `ThirdParty/mihomo-v1.19.30-goconnect2/`.
+process name, interpreter or executable directory. Its
+matching component directory was `ThirdParty/mihomo-v1.19.30-goconnect2/`.
 
 GoConnect has used the Mihomo v1.19.34 source archive since 2.2.0. Version 2.2.10
 adds opt-in UDP port reuse across literal IP destinations after each destination
-has independently matched the same primary SOCKS5 adapter. Direct, company,
-and DNS-translated traffic retain their existing policy boundaries. The patch, source lock, upstream license and
-build recipe are included in `ThirdParty/mihomo-v1.19.34-goconnect3/`.
+has independently matched the same primary SOCKS5 adapter. The local
+goconnect4 patch also supports unambiguous IPv4 mappings pinned by the
+protected DNS policy. Each return address is restored by IP and port.
+Direct and company paths remain separate. The authenticated local SOCKS
+relay uses an explicit IPv4 loopback socket for its outer UDP hop. A selected
+SOCKS5 node also uses this binding when both its server and UDP relay are
+127.0.0.1. Remote SOCKS5 relays keep their original socket selection.
+The patch also honors the explicit IPv4 tunnel address supplied by GoConnect
+independently of the DNS mapping pool. The original address selection remains
+in use when the tunnel configuration omits that field.
+The patch, source lock, upstream
+license and build recipe are included in
+`ThirdParty/mihomo-v1.19.34-goconnect4/`.

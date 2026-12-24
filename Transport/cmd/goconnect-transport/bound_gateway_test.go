@@ -7,7 +7,7 @@ import (
 )
 
 func TestBoundGatewaySelection(t *testing.T) {
-	network := func(string) (originalNetwork, error) {
+	network := func() (originalNetwork, error) {
 		return originalNetwork{Interface: "en1", Gateway: "192.168.1.1"}, nil
 	}
 	for _, kind := range []string{"hysteria2", "vless"} {
@@ -33,7 +33,7 @@ func TestBoundGatewaySelection(t *testing.T) {
 		}
 	}
 	p := map[string]any{"type": "hysteria2", "port": 443}
-	if bindSubscriptionGateway(p, "203.0.113.13", func(string) (originalNetwork, error) {
+	if bindSubscriptionGateway(p, "203.0.113.13", func() (originalNetwork, error) {
 		return originalNetwork{Interface: "utun1", Gateway: "192.168.1.1"}, nil
 	}) != nil {
 		t.Fatal("accepted tunnel")

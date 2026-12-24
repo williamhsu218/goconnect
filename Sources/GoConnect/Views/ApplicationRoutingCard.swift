@@ -6,10 +6,16 @@ struct ApplicationRoutingCard: View {
     private var mode: RoutingMode { store.configuration.routingMode }
 
     var body: some View {
-        ConnectionSummaryLink(title: "分流规则", symbol: "arrow.triangle.branch", detail: mode.title) {
-            store.navigate(to: mode == .global ? .exclusions : .applications)
+        if store.localProxyOnly {
+            ConnectionSummaryLink(title: "直连域名与 IP", symbol: "globe", detail: "本机代理") {
+                store.navigate(to: .directRules)
+            }
+        } else {
+            ConnectionSummaryLink(title: "分流规则", symbol: "arrow.triangle.branch", detail: mode.title) {
+                store.navigate(to: mode == .global ? .exclusions : .applications)
+            }
+            .help(store.accessExplanation)
         }
-        .help(store.accessExplanation)
     }
 }
 

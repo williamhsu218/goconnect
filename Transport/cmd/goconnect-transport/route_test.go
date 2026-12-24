@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,29 @@ import (
 	"testing"
 	"time"
 )
+
+func fullDirectRuleList() []domainRule {
+	rules := make([]domainRule, 512)
+	for i := range rules {
+		rules[i] = domainRule{Domain: fmt.Sprintf("host%d.example.org", i), IncludeSubdomains: true}
+	}
+	return rules
+}
+
+func TestDirectRuleLimitsAgreeAcrossIngressPaths(t *testing.T) {
+	r := routeRequest{OwnerPID: 123, Token: strings.Repeat("x", 72), SOCKSPort: 1234,
+		TransparentRouting: true, LiveRouting: true, Gateway: "192.0.2.20", DirectDomains: fullDirectRuleList()}
+	front := proxyFrontRequest{Port: r.SOCKSPort, Token: r.Token, Password: strings.Repeat("p", 32), DirectDomains: r.DirectDomains}
+	data, err := json.Marshal(r)
+	if err != nil || len(data) > 65536 || r.validate() != nil || front.validate() != nil {
+		t.Fatal("full list rejected", len(data), err, r.validate(), front.validate())
+	}
+	r.DirectDomains = append(r.DirectDomains, domainRule{Domain: "extra.example.org"})
+	front.DirectDomains = r.DirectDomains
+	if r.validate() == nil || front.validate() == nil {
+		t.Fatal("accepted more than 512 direct entries")
+	}
+}
 
 func TestCanceledProbeDoesNotReportTrafficFallback(t *testing.T) {
 	failure := errors.New("probe process stopped")

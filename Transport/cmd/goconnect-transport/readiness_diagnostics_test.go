@@ -13,6 +13,41 @@ import (
 	"time"
 )
 
+func TestTransparentReadinessRequiresAssignedAddresses(t *testing.T) {
+	address := func(s string) net.Addr {
+		t.Helper()
+		ip, network, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		network.IP = ip
+		return network
+	}
+	v4, v6 := address(systemCaptureAddress+"/30"), address(systemCaptureIPv6+"/126")
+	if err := verifyManagedTunAddresses([]net.Addr{v6, address("fe80::1/64"), v4}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		addresses []net.Addr
+		fail      error
+	}{
+		{"lookup-error", nil, syscall.ENXIO},
+		{"missing-v6", []net.Addr{v4}, nil},
+		{"missing-v4", []net.Addr{v6}, nil},
+		{"dns-pool-as-tunnel", []net.Addr{address("198.18.0.1/30"), v6}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, d := coreReadinessWith(&http.Client{Timeout: time.Second}, 1, "test", "utun100", func(string) (*net.Interface, error) {
+				return &net.Interface{Flags: net.FlagUp}, verifyManagedTunAddresses(tc.addresses, tc.fail)
+			})
+			if ok || sanitizeDiagnosticDetails(d).Reason != "tun_address_mismatch" || d.HTTPStatus != 0 {
+				t.Fatalf("mismatched TUN reached controller: %+v", d)
+			}
+		})
+	}
+}
+
 func TestCoreReadinessDistinguishesFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, reason string

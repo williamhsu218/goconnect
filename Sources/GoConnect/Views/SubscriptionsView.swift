@@ -242,7 +242,7 @@ struct SubscriptionsView: View {
             HStack { ProgressView().controlSize(.small); Text("正在读取订阅…").font(.callout).foregroundStyle(.secondary) }
         }
         if store.busy {
-            Label("连接期间可浏览和更新订阅，断开后可切换节点。", systemImage: "info.circle")
+            Label("连接稳定后可选择新节点。确认切换时会短暂断开并重连。", systemImage: "info.circle")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -289,7 +289,7 @@ private struct SubscriptionNodesView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             if let count = item.payload.unsupportedCount, count > 0 {
-                Label("另有 \(count) 个节点的协议或传输暂不支持，未导入。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                Label("另有 \(count) 个节点因协议、传输或前置代理配置不受支持，未导入。", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 12) {
                 if store.nodeLatency.isRunning {
@@ -307,7 +307,7 @@ private struct SubscriptionNodesView: View {
             Text("经物理网卡测试 gstatic.com 的 HTTPS 响应，每次最长 8 秒。成功率统计最近 5 次有效测试。")
                 .font(.caption).foregroundStyle(.secondary)
             if let retainedNode {
-                Label("当前线路节点「\(retainedNode.name)」已从最新订阅移除，现继续保留原配置。可在下方选择新节点切换。", systemImage: "info.circle")
+                Label("当前节点「\(retainedNode.name)」已移除或新配置不受支持，仍沿用上次保存的配置。可在下方切换节点。", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -371,18 +371,18 @@ private struct SubscriptionNodesView: View {
             .frame(minHeight: 44)
 
             Group {
-                if selected {
+                if selected && !store.usingBackup {
                     Label("当前选用", systemImage: "checkmark.circle.fill")
                         .font(.callout.weight(.medium))
                         .foregroundStyle(AppTheme.accent)
                 } else {
                     Button { store.useNode(node, in: item) } label: {
-                        Text("使用节点").frame(maxWidth: .infinity)
+                        Text(selected ? "切回主节点…" : store.busy ? "切换节点…" : "使用节点").frame(maxWidth: .infinity)
                     }
                     .appActionStyle()
-                    .disabled(store.busy || store.subscriptionWorking)
-                    .help(store.busy ? "断开 VPN 后可切换节点" : "使用此节点作为当前线路")
-                    .accessibilityLabel("使用节点 \(node.name)")
+                    .disabled(store.subscriptionWorking || (store.busy ? !store.canBeginRoutingDraft : store.routingDraft != nil))
+                    .help(store.busy ? "检查更改并确认重连" : "使用此节点作为当前线路")
+                    .accessibilityLabel("\(store.busy ? "切换节点" : "使用节点") \(node.name)")
                 }
             }
             .frame(maxWidth: .infinity, minHeight: AppTheme.actionHeight)

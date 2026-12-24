@@ -59,7 +59,7 @@ func (t *companyOuterTarget) pin(ips []string) error {
 	for i, raw := range ips {
 		ip, err := netip.ParseAddr(raw)
 		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast() || slices.Contains(ips[:i], raw) ||
-			netip.MustParsePrefix(managedDNSFakeIPRange).Contains(ip) ||
+			reservedMappingAddress(ip) ||
 			netip.MustParsePrefix(systemCaptureAddress+"/30").Contains(ip) ||
 			validateCompanyGateway(t.networks, ip) != nil {
 			return errors.New("unusable company gateway address")

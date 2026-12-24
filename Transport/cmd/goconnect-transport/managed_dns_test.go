@@ -152,23 +152,49 @@ func queryManagedDNSType(port uint16, name, network string, questionType dnsmess
 
 func startManagedDNSCore(t *testing.T, cfg map[string]any, port uint16) {
 	t.Helper()
-	runtime := os.Getenv("GOCONNECT_TEST_RUNTIME")
-	if runtime == "" {
-		t.Skip("packaged runtime required")
-	}
+	startManagedDNSFixture(t, cfg, port, nil)
+}
+
+func startManagedDNSFixture(t *testing.T, cfg map[string]any, port uint16, child *nativeChildRun) {
+	t.Helper()
 	cfg["tun"].(map[string]any)["enable"] = false
+	if child != nil {
+		delete(cfg, "external-controller")
+		delete(cfg, "secret")
+	}
 	dir := t.TempDir()
-	wire, _ := json.Marshal(cfg)
+	wire, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(file, wire, 0600); err != nil {
 		t.Fatal(err)
+	}
+	if child != nil && child.sameProcess {
+		child.config = file
+		return
+	}
+	runtime := os.Getenv("GOCONNECT_TEST_RUNTIME")
+	if runtime == "" {
+		t.Skip("packaged runtime required")
 	}
 	logFile, err := os.Create(filepath.Join(dir, "core.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(filepath.Join(runtime, "bin/mihomo"), "-d", dir, "-f", file)
-	rootLauncher := os.Getenv("GOCONNECT_APP_CHILD_ROOT_LAUNCHER")
+	// A leftover native-test environment must never elevate another DNS test.
+	var rootLauncher string
+	if child != nil {
+		rootLauncher = os.Getenv("GOCONNECT_APP_CHILD_ROOT_LAUNCHER")
+		if rootLauncher != "" {
+			expected, err := filepath.Abs("../../../script/run_app_child_test_core.py")
+			if err != nil || rootLauncher != expected {
+				t.Fatal("only the checked-in loopback launcher is permitted")
+			}
+		}
+	}
 	lease := filepath.Join(dir, "native-test-lease")
 	if rootLauncher != "" {
 		binary := filepath.Join(runtime, "bin/mihomo")
@@ -201,6 +227,7 @@ func startManagedDNSCore(t *testing.T, cfg map[string]any, port uint16) {
 					t.Errorf("isolated root core cleanup failed: %v", rootError)
 				}
 			case <-time.After(5 * time.Second):
+				t.Error("isolated core did not exit after release of its test lease")
 				cmd.Process.Kill()
 				<-rootDone
 			}
@@ -209,9 +236,18 @@ func startManagedDNSCore(t *testing.T, cfg map[string]any, port uint16) {
 			cmd.Wait()
 		}
 		logFile.Close()
-		if t.Failed() {
-			log, _ := os.ReadFile(logFile.Name())
-			t.Log(string(log))
+		if child != nil || t.Failed() {
+			log, err := os.ReadFile(logFile.Name())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if child != nil {
+				child.observed = identifiedConnections(log)
+			}
+			if t.Failed() {
+				t.Log(string(log))
+			}
 		}
 	})
 	attempts := 80
@@ -432,6 +468,106 @@ func TestManagedDNSWhitelistAndGlobalPoliciesDiffer(t *testing.T) {
 			}
 		} else if dns["enhanced-mode"] != "normal" || dns["direct-nameserver"].([]string)[0] != "https://1.1.1.1/dns-query#GoConnect" {
 			t.Fatal("global protection changed", dns)
+		}
+	}
+}
+
+func TestLiveManagedDNSFullDirectRuleList(t *testing.T) {
+	if os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
+		t.Skip("packaged runtime required")
+	}
+	for _, mode := range []string{modeGlobal, modeWhitelist} {
+		t.Run(mode, func(t *testing.T) {
+			native := newAddressPolicyDNS(t, "192.0.2.53")
+			other := newAddressPolicyDNS(t, "192.0.2.54")
+			port, _ := freePort()
+			api, _ := freePort()
+			r := routeRequest{RoutingMode: mode, DirectDomains: fullDirectRuleList(),
+				managedDNS: &managedDNSPlan{port: port, resolvers: []nativeResolver{
+					{servers: []netip.Addr{netip.MustParseAddr("127.0.0.1")}, port: native.port},
+				}}}
+			cfg := makeTransparentConfig(r, "utun99", api, originalNetwork{Interface: "lo0"}, nil, tailscaleBypass{})
+			cfg["dns"].(map[string]any)["nameserver"] = other.upstream()
+			startManagedDNSCore(t, cfg, port)
+			for _, i := range []int{0, 255, 256, 511, 512} {
+				name := fmt.Sprintf("www.host%d.example.org", i)
+				answer, err := queryManagedDNS(port, name, "udp4")
+				if err != nil || len(answer.Answers) != 1 {
+					t.Fatal(name, err, answer)
+				}
+				a, ok := answer.Answers[0].Body.(*dnsmessage.AResource)
+				if !ok || (a.A == native.address.As4()) != (i < 512) {
+					t.Fatal("unexpected DNS policy at rule boundary", name, a)
+				}
+			}
+		})
+	}
+}
+
+// A direct rule changes the traffic exit. It must not replace the resolver
+// assigned to a more specific private zone with the default network DNS.
+func TestLiveManagedDNSDirectRulesPreserveSupplementalResolvers(t *testing.T) {
+	if os.Getenv("GOCONNECT_TEST_RUNTIME") == "" {
+		t.Skip("packaged runtime required")
+	}
+	for _, mode := range []string{modeGlobal, modeWhitelist} {
+		for _, useSet := range []bool{false, true} {
+			name := mode + "/manual"
+			if useSet {
+				name = mode + "/shared"
+			}
+			t.Run(name, func(t *testing.T) {
+				base := newAddressPolicyDNS(t, "192.0.2.1")
+				office := newAddressPolicyDNS(t, "192.0.2.2")
+				lab := newAddressPolicyDNS(t, "192.0.2.3")
+				loopback := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+				port, _ := freePort()
+				api, _ := freePort()
+				r := routeRequest{
+					RoutingMode: mode, originalIPv4Only: true,
+					managedDNS: &managedDNSPlan{port: port, resolvers: []nativeResolver{
+						{servers: loopback, port: base.port, searchDomains: []string{"office.example"}, order: 100},
+						{servers: loopback, port: office.port, domain: "office.example", order: 200},
+						{servers: loopback, port: lab.port, searchDomains: []string{"lab.office.example"}, scoped: true},
+					}},
+					DirectDomains: []domainRule{
+						{Domain: "office.example"},
+						{Domain: "files.office.example"},
+						{Domain: "dev.office.example", IncludeSubdomains: true},
+						{Domain: "ci.lab.office.example"},
+						{Domain: "otheroffice.example"},
+					},
+				}
+				if useSet {
+					r.DirectDomains = nil
+					r.ruleSet = fixtureRules(t, "+.office.example\n=ci.lab.office.example\n=otheroffice.example\n")
+				}
+				cfg := makeTransparentConfig(r, "utun99", api, originalNetwork{Interface: "lo0"}, nil, tailscaleBypass{})
+				cfg["dns"].(map[string]any)["nameserver"] = base.upstream()
+				startManagedDNSCore(t, cfg, port)
+				for _, tc := range []struct {
+					host string
+					want *addressPolicyDNS
+				}{
+					{"office.example", office}, {"files.office.example", office},
+					{"test.dev.office.example", office}, {"ci.lab.office.example", lab},
+					{"otheroffice.example", base},
+				} {
+					for _, network := range []string{"udp4", "tcp4"} {
+						answer, err := queryManagedDNS(port, tc.host, network)
+						if err != nil || len(answer.Answers) != 1 {
+							t.Fatal(tc.host, network, err, answer)
+						}
+						a, ok := answer.Answers[0].Body.(*dnsmessage.AResource)
+						if !ok || a.A != tc.want.address.As4() {
+							t.Errorf("%s via %s resolved to %v, want %s", tc.host, network, a, tc.want.address)
+						}
+					}
+					if tc.want != base && base.queries.Load() != 0 {
+						t.Fatalf("private name %s reached the default resolver", tc.host)
+					}
+				}
+			})
 		}
 	}
 }

@@ -55,9 +55,11 @@ enum CompanyLocalRoutes {
 }
 
 extension AppStore {
-    var hasCompanyScope: Bool {
-        companyConfiguration.primaryProfileID == configuration.activeProfileID &&
-            configuration.activeConnection.subscription != nil && !companyConfiguration.networks.isEmpty
+    var hasCompanyScope: Bool { hasCompanyScope(in: configuration) }
+
+    func hasCompanyScope(in value: Configuration) -> Bool {
+        companyConfiguration.primaryProfileID == value.activeProfileID &&
+            value.activeConnection.subscription != nil && !companyConfiguration.networks.isEmpty
     }
 
     var hasCompanyAccessSession: Bool {

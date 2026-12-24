@@ -22,7 +22,7 @@ proxies:
     uuid: test
     network: ws
     tls: true
-    dialer-proxy: other
+    dialer-proxy: DIRECT
     ws-opts: {path: /ws, headers: {Host: example.com}}
     certificate: /private/file
 `))
@@ -38,6 +38,27 @@ proxies:
 	}
 	if !strings.Contains(s, "ws-opts") {
 		t.Fatal("WS transport lost")
+	}
+}
+
+func TestSubscriptionSkipsDependentAndMalformedNodes(t *testing.T) {
+	const base = "{name: base, type: socks5, server: 192.0.2.1, port: 1080}"
+	for _, fields := range []string{
+		"type: socks5, dialer-proxy: base", "type: vmess, dialer-proxy: [base]",
+		"type: 'vmess|vless'", "type: ss, plugin: [ss]", "type: ss, plugin: simple-obfs",
+		"type: trojan, network: [tcp]", "type: vless, network: httpupgrade", "type: vless, network: h2",
+	} {
+		t.Run(fields, func(t *testing.T) {
+			bad := "{name: bad, server: 192.0.2.2, port: 443, " + fields + "}"
+			data := []byte("proxies: [" + base + ", " + bad + "]")
+			nodes, err := parseSubscription(data)
+			if err != nil || len(nodes) != 1 || nodes[0].Name != "base" || subscriptionUnsupported(data, nodes) != 1 {
+				t.Fatalf("unsupported node silently imported: %v, %v", nodes, err)
+			}
+			if _, err := parseSubscription([]byte("proxies: [" + bad + "]")); !errors.Is(err, errNoSupportedNodes) {
+				t.Fatalf("unsupported-only catalog must fail: %v", err)
+			}
+		})
 	}
 }
 

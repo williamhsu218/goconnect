@@ -95,4 +95,5 @@ public struct RouteSnapshot: Codable, Sendable {
     public var routingMode: RoutingMode?
     public var tailscaleActive: Bool?
     public var tailscaleRoutes: Int?
+    public var fakeIPPool: String?
 }

@@ -24,7 +24,7 @@ struct ConnectionView: View {
                     InlineNotice(text: "网络进程尚未完全退出，已暂停重连。请导出诊断，重启 macOS 后再试。", symbol: "exclamationmark.triangle")
                 }
 
-                if store.showsCompanyConnection {
+                if !store.localProxyOnly && store.showsCompanyConnection {
                     CompanyConnectionCard(store: store)
                 }
 

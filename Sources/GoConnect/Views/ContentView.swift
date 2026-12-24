@@ -46,6 +46,10 @@ struct ContentView: View {
                 ToolbarItem(placement: .principal) { workspaceNavigation }
             }
             .onChange(of: store.page) { _, page in showPage(page) }
+            .sheet(isPresented: $store.reviewingRoutingDraft) {
+                if let draft = store.routingDraft { RoutingReview(store: store, draft: draft) }
+            }
+            .sheet(isPresented: $store.showingBackupSettings) { BackupSettings(store: store) }
             .sheet(isPresented: $store.passwordRequested) { ConnectionPasswordSheet(store: store) }
             .confirmationDialog("放弃未保存的更改？", isPresented: $store.discardProfileChangesRequested) {
                 Button("放弃更改", role: .destructive) { store.discardProfileChanges() }
@@ -62,6 +66,9 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 if section.pages.count > 1 {
                     sectionNavigation(section, page: displayedPage)
+                }
+                if store.switchInProgress || store.routingDraft != nil || (section == .routing && store.canBeginRoutingDraft) {
+                    RoutingChangesBar(store: store)
                 }
                 ZStack {
                     pageContent(displayedPage)
@@ -122,7 +129,7 @@ struct ContentView: View {
                 let selected = section == selection
                 Button {
                     if !selected {
-                        let destination = section == .routing && store.configuration.routingMode == .global
+                        let destination = section == .routing && store.routingEditorConfiguration.routingMode == .global
                             ? Page.exclusions : section.defaultPage
                         store.navigate(to: destination)
                     }
@@ -172,7 +179,7 @@ struct ContentView: View {
                     .appActionStyle()
                     .help("查看连接边界与分流优先级")
                     .popover(isPresented: $showingRoutingHelp) {
-                        ConnectionBoundaryHelpView(mode: store.configuration.routingMode)
+                        ConnectionBoundaryHelpView(mode: store.routingEditorConfiguration.routingMode)
                     }
             }
         }

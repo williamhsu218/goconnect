@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"goconnect.local/transport/internal/bridge"
@@ -14,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -98,28 +96,8 @@ func TestLiveIPv6TLSUsesHostnameWithoutBypassingVPN(t *testing.T) {
 			if err = writeLiveRules(dir, paths); err != nil {
 				t.Fatal(err)
 			}
-			data, err := json.Marshal(config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(dir, "config.json")
-			if err = os.WriteFile(path, data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			cmd := exec.Command(filepath.Join(runtime, "bin/mihomo"), "-d", dir, "-f", path)
 			coreLogPath := filepath.Join(dir, "core.log")
-			coreLog, err := os.Create(coreLogPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer coreLog.Close()
-			cmd.Stdout = coreLog
-			cmd.Stderr = coreLog
-			if err = cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() { cmd.Process.Kill(); cmd.Wait() }()
-			api := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
+			api := startLiveProcessCore(t, runtime, dir, config)
 			defer api.CloseIdleConnections()
 			ready := false
 			for i := 0; i < 60; i++ {
@@ -165,10 +143,25 @@ func TestLiveIPv6TLSUsesHostnameWithoutBypassingVPN(t *testing.T) {
 				snapshot, _ := coreSnapshot(api, control, token)
 				contents, _ := os.ReadFile(coreLogPath)
 				t.Logf("core connections: %+v; expected paths: %+v\n%s", snapshot, paths, contents)
-				if len(paths) > 0 && strings.Contains(string(contents), "find process error") {
-					t.Skip("当前用户态 Mihomo 无法读取进程路径；精确路径需由显式 root TUN 验收覆盖")
+				if len(paths) > 0 && os.Getenv("GOCONNECT_TEST_LIVE_FD") == "" && strings.Contains(string(contents), "find process error") {
+					t.Skip("普通权限未识别进程路径，请使用授权的独立核心复测")
 				}
 				t.Fatal(err)
+			}
+			if len(paths) > 0 {
+				// The TLS session is still open, so we can check the actual
+				// source executable and selected chain before the HTTP close.
+				snap, err := coreSnapshot(api, control, token)
+				if err != nil {
+					t.Fatal(err)
+				}
+				byApp := summarizeConnections(snap, paths, routeSnapshot{})
+				app := byApp.Apps[0]
+				if name == "whitelist-vpn" && (app.VPN != 1 || app.Direct != 0) ||
+					name == "direct-app" && (app.Direct != 1 || app.VPN != 0) {
+					t.Fatalf("TLS connection attribution: VPN=%d direct=%d unknown=%d", app.VPN, app.Direct, byApp.Unknown)
+				}
+				t.Logf("matched test executable, VPN=%d DIRECT=%d", app.VPN, app.Direct)
 			}
 			// Synthetic POST models the OAuth method, with no real credentials.
 			fmt.Fprint(secure, "POST /token HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")

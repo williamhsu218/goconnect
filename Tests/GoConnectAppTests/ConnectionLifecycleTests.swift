@@ -19,26 +19,8 @@ final class ConnectionLifecycleTests: XCTestCase {
         let helper = bin.appendingPathComponent("GoConnectTransport")
         // The independent address probe must not count as another VPN start.
         let probe = "if [ \"$1\" = public-ip ]; then cat >/dev/null; printf '%s\\n' '{\"event\":\"public_ip\"}'; exit 0; fi\n"
-        try ("#!/bin/sh\n" + probe + script).write(to: helper, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        try TransportFixture.install(probe + script, at: helper)
         return runtime
-    }
-    // macOS can take seconds to start a newly written executable for the first
-    // time. Validate the synthetic script in setup, before measuring lifecycle
-    // deadlines. Its public-IP branch cannot start or count a VPN session.
-    private func verifyFixtureStartup(_ runtime: URL) throws {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = runtime.appendingPathComponent("bin/GoConnectTransport")
-        process.arguments = ["public-ip"]
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        try process.run()
-        process.waitUntilExit()
-        XCTAssertEqual(process.terminationStatus, 0)
-        let data = try XCTUnwrap(try output.fileHandleForReading.readToEnd())
-        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"event":"public_ip"}"# + "\n")
     }
 
     private func waitUntil(_ predicate: () -> Bool) async throws {
@@ -58,7 +40,6 @@ final class ConnectionLifecycleTests: XCTestCase {
         while IFS= read -r ignored; do :; done
         """
         )
-        try verifyFixtureStartup(runtime)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
         let diagnostics = FaultDiagnostics(directory: root.appendingPathComponent("logs"))
         let transport = TransportClient(runtimeURL: runtime, diagnostics: diagnostics)
@@ -147,6 +128,8 @@ final class ConnectionLifecycleTests: XCTestCase {
         printf '%s\\n' '{"event":"ready","port":12345,"gateway":"192.0.2.1","addresses":[]}'
         while IFS= read -r ignored; do :; done
         """)
+        // Fixture setup must not consume the failing supervisor invocation.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("retry").path))
         let route = RouteClient(temporaryDirectory: root)
         let diagnostics = FaultDiagnostics(directory: root.appendingPathComponent("logs"))
         let transport = TransportClient(runtimeURL: runtime, diagnostics: diagnostics)
@@ -323,13 +306,12 @@ final class ConnectionLifecycleTests: XCTestCase {
         _ = NSApplication.shared
         let root = try directory()
         let runtime = try runtime(in: root, script: "cat >/dev/null\nexec /bin/sleep 0.35\n")
-        try verifyFixtureStartup(runtime)
         let diagnostics = FaultDiagnostics(directory: root.appendingPathComponent("logs"))
         let transport = TransportClient(runtimeURL: runtime, diagnostics: diagnostics)
         let service = NetworkServiceClient(statusReader: { _ in .init(state: "ready", cleanIdle: true) })
         let store = AppStore(dataDirectory: root, diagnostics: diagnostics, refreshRuntime: false,
                              transportClient: transport, networkServiceClient: service)
-        try transport.startProxy(port: 12345, token: "fixture", rules: [])
+        try transport.startProxy(port: 12345, token: "fixture", password: "test-front", rules: [])
         store.phase = "connected"
         store.disconnect(source: .appTermination)
         XCTAssertTrue(transport.childIsRunning)

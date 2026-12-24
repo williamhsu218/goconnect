@@ -131,6 +131,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !waitingForTermination else { return .terminateLater }
         guard updater.canTerminateForUpdate() else { return .terminateCancel }
+        if !Self.isUpdateQA, store.routingDraft?.hasChanges == true {
+            let prompt = NSAlert()
+            prompt.messageText = "放弃分流草稿并退出？"
+            prompt.informativeText = "退出会停止当前连接，未保存的更改将丢失。"
+            prompt.addButton(withTitle: "继续编辑")
+            prompt.addButton(withTitle: "放弃并退出")
+            guard prompt.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
         guard !Self.isUpdateQA, store.needsTerminationWait else { return .terminateNow }
         waitingForTermination = true
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))
@@ -143,6 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) {
         if !Self.isUpdateQA {
+            store.discardRoutingDraft()
             FaultDiagnostics.shared.record(.appStopping)
             menuBar?.tearDown(); store.nodeLatency.stop(); store.disconnect(source: .appTermination)
         }

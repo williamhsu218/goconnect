@@ -90,10 +90,19 @@ public struct SavedConnection: Codable, Equatable, Identifiable, Sendable {
     public var excludedApplications: [AllowedApplication]
     public var routingMode: RoutingMode
     public var directDomains: [DomainRule] = []
+    /// Opt-in only. Without a verified direct app list public DNS stays on the proxy.
+    public var directAppDNS = false
+    /// Independent of the legacy accessMode, which was also used for transparent sessions.
+    public var localProxyOnly = false
+    public var ruleSetIDs: [UUID] = []
+    public var usesDirectAppDNS: Bool {
+        directAppDNS && routingMode == .global && !excludedApplications.isEmpty
+    }
+    public var failover: NodeFailoverPreference?
     public var accessMode: AccessMode = .applicationProxy
     public var companyRoutesEnabled = false
     public var usesCompanyRoutes: Bool { subscription == nil && companyRoutesEnabled }
-    public var connectionSummary: String { routingMode.title }
+    public var connectionSummary: String { localProxyOnly ? "仅本机代理" : routingMode.title }
     public var automaticRemoteNetworks = true
     public var remoteNetworks: [String] = []
     public var subscription: SubscriptionSelection?
@@ -111,7 +120,7 @@ public struct SavedConnection: Codable, Equatable, Identifiable, Sendable {
         self.profile = profile; self.applications = applications
         self.excludedApplications = excludedApplications; self.routingMode = routingMode
     }
-    private enum CodingKeys: String, CodingKey { case profile, applications, excludedApplications, routingMode, directDomains, subscription, automaticRemoteNetworks, remoteNetworks, accessMode, companyRoutesEnabled }
+    private enum CodingKeys: String, CodingKey { case profile, applications, excludedApplications, routingMode, directDomains, subscription, automaticRemoteNetworks, remoteNetworks, accessMode, companyRoutesEnabled, directAppDNS, failover, localProxyOnly, ruleSetIDs }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         accessMode = try values.decodeIfPresent(AccessMode.self, forKey: .accessMode) ?? .applicationProxy
@@ -120,6 +129,10 @@ public struct SavedConnection: Codable, Equatable, Identifiable, Sendable {
         excludedApplications = try values.decodeIfPresent([AllowedApplication].self, forKey: .excludedApplications) ?? []
         routingMode = try values.decodeIfPresent(RoutingMode.self, forKey: .routingMode) ?? .whitelist
         directDomains = try values.decodeIfPresent([DomainRule].self, forKey: .directDomains) ?? []
+        ruleSetIDs = try values.decodeIfPresent([UUID].self, forKey: .ruleSetIDs) ?? []
+        localProxyOnly = try values.decodeIfPresent(Bool.self, forKey: .localProxyOnly) ?? false
+        directAppDNS = try values.decodeIfPresent(Bool.self, forKey: .directAppDNS) ?? false
+        failover = try values.decodeIfPresent(NodeFailoverPreference.self, forKey: .failover)
         automaticRemoteNetworks = try values.decodeIfPresent(Bool.self, forKey: .automaticRemoteNetworks) ?? true
         remoteNetworks = try values.decodeIfPresent([String].self, forKey: .remoteNetworks) ?? []
         subscription = try values.decodeIfPresent(SubscriptionSelection.self, forKey: .subscription)
@@ -129,6 +142,13 @@ public struct SavedConnection: Codable, Equatable, Identifiable, Sendable {
 
 public struct Configuration: Codable, Equatable, Sendable {
     public var schemaVersion = 7
+    // A v7 reader silently ignores new fields. In particular, a saved
+    // local-only line must never turn into a system-wide VPN on downgrade.
+    public var fileSchemaVersion: Int {
+        ruleSets.isEmpty && !connections.contains(where: { $0.localProxyOnly || !$0.ruleSetIDs.isEmpty })
+            ? schemaVersion : max(8, schemaVersion)
+    }
+    public var ruleSets: [DirectRuleSet] = []
     public var connections: [SavedConnection]
     public var activeProfileID: UUID
     private var activeIndex: Int { connections.firstIndex { $0.id == activeProfileID } ?? 0 }
@@ -171,6 +191,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public mutating func add(name: String, copyCurrent: Bool) throws {
         guard connections.count < 64, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ConfigurationError.invalidProfiles }
         var item = copyCurrent ? connections[activeIndex] : SavedConnection()
+        item.failover = nil
         item.profile.id = UUID(); item.profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         item.profile.rememberPassword = false
         connections.append(item); activeProfileID = item.id
@@ -180,11 +201,12 @@ public struct Configuration: Codable, Equatable, Sendable {
         connections.removeAll { $0.id == id }
         if activeProfileID == id { activeProfileID = connections[0].id }
     }
-    private enum CodingKeys: String, CodingKey { case schemaVersion, connections, activeProfileID, profile, applications }
+    private enum CodingKeys: String, CodingKey { case schemaVersion, connections, activeProfileID, profile, applications, ruleSets }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let version = try values.decode(Int.self, forKey: .schemaVersion)
-        guard [1, 2, 3, 4, 5, 6, 7].contains(version) else { throw ConfigurationError.unsupportedVersion }
+        guard (1...8).contains(version) else { throw ConfigurationError.unsupportedVersion }
+        ruleSets = try values.decodeIfPresent([DirectRuleSet].self, forKey: .ruleSets) ?? []
         if version == 1 {
             let profile = try values.decode(VPNProfile.self, forKey: .profile)
             connections = [SavedConnection(profile: profile, applications: try values.decode([AllowedApplication].self, forKey: .applications))]
@@ -196,23 +218,27 @@ public struct Configuration: Codable, Equatable, Sendable {
                   Set(connections.map(\.id)).count == connections.count,
                   connections.contains(where: { $0.id == activeProfileID }) else { throw ConfigurationError.invalidProfiles }
         }
+        try validateRuleSets()
     }
     public func encode(to encoder: Encoder) throws {
+        try validateRuleSets()
         var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(schemaVersion, forKey: .schemaVersion)
+        try values.encode(fileSchemaVersion, forKey: .schemaVersion)
+        if !ruleSets.isEmpty { try values.encode(ruleSets, forKey: .ruleSets) }
         try values.encode(connections, forKey: .connections)
         try values.encode(activeProfileID, forKey: .activeProfileID)
     }
 }
 
 public enum ConfigurationError: LocalizedError {
-    case invalidCompanyMode
+    case invalidCompanyMode, domainRulesTooLarge
     case invalidServer, invalidUsername, invalidName, invalidDomainRules, profileChanged, unsupportedVersion, missingIdentity, invalidProfiles
     public var errorDescription: String? {
         switch self {
         case .invalidServer: return "请输入有效的 HTTPS 服务器地址，可包含端口和连接组路径，不要包含密码或查询参数。"
         case .invalidUsername: return "请填写用户名；用户名和连接组不能包含换行。"
-        case .invalidDomainRules: return "每条线路最多保存 256 条有效且不重复的域名/IP规则。"
+        case .invalidDomainRules: return "每条线路最多保存 \(DomainRule.maximumCount) 条有效且不重复的直连规则。"
+        case .domainRulesTooLarge: return "直连规则已超出网络服务的 64 KiB 限制，请精简后重试。"
         case .invalidName: return "请填写线路名称。"
         case .profileChanged: return "这条线路已发生变化，请返回列表后重新编辑。"
         case .unsupportedVersion: return "配置来自更新版本，当前版本无法读取。原文件已保留。"
@@ -238,7 +264,7 @@ public struct ConfigurationFile {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let existing = try? Data(contentsOf: url),
            let object = try? JSONSerialization.jsonObject(with: existing) as? [String: Any],
-           let version = object["schemaVersion"] as? Int, version < configuration.schemaVersion {
+           let version = object["schemaVersion"] as? Int, version < configuration.fileSchemaVersion {
             let backup = url.deletingPathExtension().appendingPathExtension("v\(version).backup.json")
             if !FileManager.default.fileExists(atPath: backup.path) {
                 try existing.write(to: backup, options: .withoutOverwriting)

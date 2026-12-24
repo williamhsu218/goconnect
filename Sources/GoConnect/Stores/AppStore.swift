@@ -38,6 +38,15 @@ final class AppStore {
     var companyFile: CompanyConnectionFile { CompanyConnectionFile(url: file.url.deletingLastPathComponent().appendingPathComponent("company-connection.json")) }
     var page: Page = .connection
     var configuration = Configuration()
+    var routingDraft: RoutingDraft?
+    var reviewingRoutingDraft = false
+    var lineSwitch: LineSwitch?
+    var switchInProgress: Bool { lineSwitch != nil }
+    var checkingBackup = false
+    @ObservationIgnored var backupTask: Task<Void, Never>?
+    @ObservationIgnored var failoverMonitor = NodeFailoverMonitor()
+    @ObservationIgnored var lastBackupCheckID: UUID?
+    var showingBackupSettings = false
     var subscriptions: [Subscription] = []
     var updateOperationBlocked = false
     var subscriptionWorking = false
@@ -46,7 +55,7 @@ final class AppStore {
     var catalog: [AllowedApplication] = []
     var scanning = false
     var canEditApplications: Bool {
-        configurationReadable && !busy
+        canWriteRouting
     }
     var applicationSearch = ""
     var excludedApplicationSearch = ""
@@ -87,6 +96,11 @@ final class AppStore {
     private(set) var pendingPasswordTest = false
     private var token = ""
     private var socksPort: UInt16 = 0
+    @ObservationIgnored private var startingRules: RuleSetSnapshot?
+    @ObservationIgnored private var proxyScope: LocalProxyCompanyScope?
+    var ruleSetEditorOpen = false
+    var ruleSetWorking = false
+    var transportRuntime: URL { transport.runtimeURL }
     private var routeReported = false
     private var stopFailed = false
     private var awaitingRouteCleanup = false
@@ -99,18 +113,25 @@ final class AppStore {
     private var disconnectRecoverySuggestion: String?
     private var unexpectedDisconnectReported = false
     private var transportRecovering = false
-    @ObservationIgnored private var sessionSubscriptionNode: SubscriptionNode?
+    var sessionSubscriptionNode: SubscriptionNode?
     private let transport: TransportClient
+    private let proxyFront: TransportClient
+    private(set) var localProxyPort: UInt16?
+    @ObservationIgnored private var proxyLogin: LocalProxyLogin?
     private let publicIPChecker: PublicIPChecker
     private let route: RouteClient
     private var connectionGeneration = UUID()
     var recoveryRequired = false
-    var accessTitle: String { configuration.routingMode.title }
+    var localProxyOnly: Bool { configuration.activeConnection.localProxyOnly }
+    var accessTitle: String { configuration.activeConnection.connectionSummary }
     var usesCompanyRoutes: Bool { configuration.activeConnection.usesCompanyRoutes }
-    var accessExplanation: String { configuration.routingMode.explanation }
+    var accessExplanation: String {
+        localProxyOnly ? "仅处理手动设置了代理的请求。系统代理、DNS 和路由保持不变。" : configuration.routingMode.explanation
+    }
     let networkService: NetworkServiceClient
     let keychain = KeychainStore()
     let nodeLatency: NodeLatencyStore
+    let measureBackup: @MainActor (SubscriptionNode) async -> NodeLatencyResult
     @ObservationIgnored private var legacyYunyooUsage: YunyooUsageStore?
     // Kept for legacy data/types; the current UI never mounts quota/login views.
     // Do not load provider credentials or caches during ordinary app startup.
@@ -128,11 +149,18 @@ final class AppStore {
     init(dataDirectory: URL? = nil, diagnostics: FaultDiagnostics = .shared, refreshRuntime: Bool = true,
          transportClient: TransportClient? = nil, routeClient: RouteClient? = nil, publicIPChecker: PublicIPChecker? = nil,
          yunyooUsageStore: YunyooUsageStore? = nil, networkServiceClient: NetworkServiceClient? = nil,
+         measureBackup: (@MainActor (SubscriptionNode) async -> NodeLatencyResult)? = nil,
          discoverCompanyLocalRoutes: @escaping ([String]) -> [CompanyLocalApproval] = CompanyLocalRoutes.candidates) {
         self.discoverCompanyLocalRoutes = discoverCompanyLocalRoutes
         self.networkService = networkServiceClient ?? NetworkServiceClient()
         self.publicIPChecker = publicIPChecker ?? PublicIPChecker()
-        self.transport = transportClient ?? TransportClient(); self.route = routeClient ?? RouteClient()
+        let transport = transportClient ?? TransportClient()
+        self.transport = transport
+        self.proxyFront = TransportClient(runtimeURL: transport.runtimeURL, diagnostics: diagnostics)
+        self.route = routeClient ?? RouteClient()
+        self.measureBackup = measureBackup ?? { node in
+            await NodeLatencyTester().measure(node, runtime: transport.runtimeURL)
+        }
         self.diagnostics = diagnostics
         let base = dataDirectory ?? ProcessInfo.processInfo.environment["GOCONNECT_DATA_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(Product.bundleID)
@@ -147,12 +175,14 @@ final class AppStore {
         do { configuration = try file.load() }
         catch { configurationReadable = false; show(error.localizedDescription, error: true) }
         transport.onEvent = { [weak self] event in self?.handle(event) }
+        proxyFront.onEvent = { [weak self] event in self?.handleProxyFront(event) }
         route.onState = { [weak self] state in self?.handleRoute(state) }
         route.onSnapshot = { [weak self] snapshot in
             guard let self else { return }
             self.routeSnapshot = snapshot
             if snapshot.state == "ready", ["authorizing", "connected", "reconnecting"].contains(self.phase), self.pathHealth != snapshot.pathHealth {
                 self.pathHealth = snapshot.pathHealth
+                self.considerBackup()
             }
             if let state = snapshot.company {
                 if snapshot.state == "ready", let mode = state.accessMode,
@@ -225,12 +255,12 @@ final class AppStore {
         if refreshRuntime { refreshEnvironment() }
     }
     private var updateNetworkRuntimeActive: Bool {
-        busy || transport.isRunning || route.isRunning || company.isRunning || company.busy || companyTransport.isRunning || recoveryRequired
+        busy || transport.isRunning || proxyFront.isRunning || route.isRunning || company.isRunning || company.busy || companyTransport.isRunning || recoveryRequired
     }
     var updateSafetyState: UpdateSafetyState {
         UpdateSafetyState(connectionOrServiceActive: updateNetworkRuntimeActive || networkService.blocksUpdateInstallation,
-                          hasUnsavedDraft: profileDraft != nil || companyDraftOpen, isTestingNodes: nodeLatency.isRunning,
-                          isUpdatingSubscriptions: subscriptionWorking,
+                          hasUnsavedDraft: profileDraft != nil || companyDraftOpen || routingDraft != nil || ruleSetEditorOpen, isTestingNodes: nodeLatency.isRunning || checkingBackup,
+                          isUpdatingSubscriptions: subscriptionWorking || ruleSetWorking,
                           isMaintainingService: networkService.working || phase == "serviceMaintenance")
     }
     func allowsOperationDuringUpdate() -> Bool {
@@ -308,6 +338,7 @@ final class AppStore {
         }
     }
     var statusSubtitle: String {
+        if let lineSwitch { return lineSwitch.detail }
         if networkRecoveryActive { return "正在等待原网络稳定并重新连接。你可以随时停止恢复。" }
         if phase == "connected", let detail = pathHealth?.statusDetail { return detail }
         return switch phase {
@@ -342,7 +373,7 @@ final class AppStore {
         } catch { show(error.localizedDescription, error: true); return false }
     }
     func selectProfile(_ id: UUID) {
-        guard !company.isRunning, !company.busy, !busy, id != configuration.activeProfileID, save() else { return }
+        guard !company.isRunning, !company.busy, !busy, routingDraft == nil, id != configuration.activeProfileID, save() else { return }
         let previous = configuration
         do {
             try configuration.select(id)
@@ -357,7 +388,7 @@ final class AppStore {
     func quickConnect(_ id: UUID) {
         guard allowsOperationDuringUpdate() else { return }
         if Product.isNetworkTestApp, let reason = networkService.testHostMessage { show(reason, error: true); networkService.refresh(); return }
-        guard !busy, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil else { return }
+        guard !busy, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil, routingDraft == nil else { return }
         guard !recoveryRequired else { show("上次网络进程未能退出，已暂停重连。请导出诊断并重启 macOS 后再连接。", error: true); return }
         guard !nodeLatency.isRunning else { show("请先停止节点测试，再连接 VPN。", error: true); return }
         selectProfile(id)
@@ -367,22 +398,26 @@ final class AppStore {
     }
     func toggle(_ app: AllowedApplication, excluded: Bool = false) {
         guard canEditApplications else { return }
-        var candidate = configuration
+        var candidate = routingEditorConfiguration
         var list = excluded ? candidate.excludedApplications : candidate.applications
         if list.contains(where: { $0.id == app.id }) { list.removeAll { $0.id == app.id } }
         else {
             if let issue = ApplicationRoutingSupport.issue(for: app, requiresLauncher: false) { show("「\(app.name)」：\(issue)", error: true); return }
+            guard list.count < 256 else { show("每份名单最多支持 256 个 App 或服务。", error: true); return }
             list.append(app)
         }
         if excluded { candidate.excludedApplications = list } else { candidate.applications = list }
         applyApplicationSelection(candidate)
     }
     private func applyApplicationSelection(_ candidate: Configuration) {
-        do { try file.save(candidate); configuration = candidate; show("分流名单已保存，下次连接自动应用，无需配置应用代理。") }
+        do {
+            try writeRouting(candidate)
+            if routingDraft == nil { show("分流名单已保存，下次连接自动应用，无需配置应用代理。") }
+        }
         catch { show(error.localizedDescription, error: true) }
     }
     func selected(_ app: AllowedApplication, excluded: Bool = false) -> Bool {
-        (excluded ? configuration.excludedApplications : configuration.applications).contains { $0.id == app.id }
+        (excluded ? routingEditorConfiguration.excludedApplications : routingEditorConfiguration.applications).contains { $0.id == app.id }
     }
     func launchApplication(_ app: AllowedApplication) {
         guard !app.isExecutableService else {
@@ -396,7 +431,7 @@ final class AppStore {
     }
     func filteredApps(excluded: Bool) -> [AllowedApplication] {
         let search = excluded ? excludedApplicationSearch : applicationSearch
-        let all = Dictionary((catalog + (excluded ? configuration.excludedApplications : configuration.applications)).map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first }).values
+        let all = Dictionary((catalog + (excluded ? routingEditorConfiguration.excludedApplications : routingEditorConfiguration.applications)).map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first }).values
         return all.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.bundleID.localizedCaseInsensitiveContains(search) || $0.path.localizedCaseInsensitiveContains(search) }
             .sorted { a, b in
                 if selected(a, excluded: excluded) != selected(b, excluded: excluded) { return selected(a, excluded: excluded) }
@@ -421,7 +456,7 @@ final class AppStore {
     }
     func addApplications(from urls: [URL], excluded: Bool = false) {
         guard canEditApplications, !urls.isEmpty else { return }
-        var candidate = configuration
+        var candidate = routingEditorConfiguration
         var list = excluded ? candidate.excludedApplications : candidate.applications
         var newlyAdded: [AllowedApplication] = []
 
@@ -503,34 +538,58 @@ final class AppStore {
         hasOtherRouter = false
     }
     func connect(test: Bool = false) {
+        guard routingDraft == nil else { show("请先保存或放弃分流草稿。", error: true); return }
         _ = startConnection(test: test, restoringNetwork: false, node: selectedSubscriptionNode)
     }
     @discardableResult
-    private func startConnection(test: Bool, restoringNetwork: Bool, node: SubscriptionNode?, protectCompany: Bool = false) -> Bool {
+    private func startConnection(test: Bool, restoringNetwork: Bool, node: SubscriptionNode?, protectCompany: Bool = false, reconnectPassword: String? = nil) -> Bool {
         guard !Product.isIsolatedTestApp else { show("此隔离测试包仅验收界面与配置，不接管系统网络。", error: true); return false }
         guard allowsOperationDuringUpdate() else { return false }
         if Product.isNetworkTestApp, let reason = networkService.testHostMessage { show(reason, error: true); networkService.refresh(); return false }
         let available = restoringNetwork ? networkRecoveryActive && ["idle", "failed"].contains(phase) && !networkService.working : !busy
-        guard available, !awaitingRouteCleanup, !localSessionActive, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil else { return false }
+        guard available, !ruleSetEditorOpen, !ruleSetWorking, !awaitingRouteCleanup, !localSessionActive, !company.isRunning, !company.busy, !companyDraftOpen, profileDraft == nil else { return false }
         guard !recoveryRequired else { show("上次网络进程未能退出，已暂停重连。请导出诊断并重启 macOS 后再连接。", error: true); return false }
         guard !nodeLatency.isRunning else { show("请先停止节点测试，再连接 VPN。", error: true); return false }
+        let startingConfiguration = runtimeConfiguration
+        let explicitProxy = !test && startingConfiguration.activeConnection.localProxyOnly
         do {
-            if configuration.activeConnection.subscription == nil { _ = try configuration.profile.validatedServer() }
+            if startingConfiguration.activeConnection.subscription == nil { _ = try startingConfiguration.profile.validatedServer() }
             else if node == nil { show("当前节点已不存在，请在订阅管理中重新选择。", error: true); page = .subscriptions; return false }
             guard localReady else { show("运行组件不完整，请重新运行项目构建脚本。", error: true); return false }
-            if !test { _ = try ApplicationRoutingSupport.routingPaths(for: configuration.routingApplications) }
+            let scope: LocalProxyCompanyScope?
+            if explicitProxy {
+                guard !restoringNetwork, lineSwitch == nil else { return false }
+                guard companyConfigurationReadable || startingConfiguration.activeConnection.subscription == nil else {
+                    throw CompanyConnectionError.invalid("请先处理公司连接配置读取错误。")
+                }
+                scope = try LocalProxyCompanyScope(company: companyConfiguration, configuration: startingConfiguration)
+                _ = try DomainRule.validated(startingConfiguration.directDomains)
+            } else {
+                scope = nil
+                if !test { _ = try ApplicationRoutingSupport.routingPaths(for: startingConfiguration.routingApplications) }
+            }
 
-            if configuration.activeConnection.companyRoutesEnabled && (configuration.activeConnection.subscription != nil || configuration.activeConnection.remoteNetworks.isEmpty) {
+            if startingConfiguration.activeConnection.companyRoutesEnabled && (startingConfiguration.activeConnection.subscription != nil || startingConfiguration.activeConnection.remoteNetworks.isEmpty) {
                 show("公司内网模式仅支持 AnyConnect，请先在线路配置中填写明确的公司网段。", error: true)
                 return false
             }
-            let secret = password.isEmpty && configuration.profile.rememberPassword ? (try keychain.read(configuration.profile.id) ?? "") : password
-            guard configuration.activeConnection.subscription != nil || !secret.isEmpty else {
+            let rules = test ? nil : try file.ruleSetCache.snapshot(for: startingConfiguration)
+            let secret: String
+            if startingConfiguration.activeConnection.subscription != nil { secret = "" }
+            else if let reconnectPassword { secret = reconnectPassword }
+            else if password.isEmpty && startingConfiguration.profile.rememberPassword { secret = try keychain.read(startingConfiguration.profile.id) ?? "" }
+            else { secret = password }
+            guard startingConfiguration.activeConnection.subscription != nil || !secret.isEmpty else {
                 if !restoringNetwork { pendingPasswordTest = test; passwordRequested = true }
                 return false
             }
             guard !secret.contains("\n"), !secret.contains("\r") else { show("密码不能包含换行。", error: true); return false }
-            guard restoringNetwork ? configurationReadable : save() else { return false }
+            if explicitProxy && startingConfiguration.activeConnection.subscription != nil {
+                guard configurationReadable else { throw ConfigurationError.invalidProfiles }
+                try file.save(startingConfiguration)
+            } else {
+                guard restoringNetwork ? configurationReadable : save() else { return false }
+            }
             pathHealth = nil
             testOnly = test; routeReported = false; stopFailed = false; routeSnapshot = nil; connectedAt = nil; addresses = []; received = 0; sent = 0
             trafficHistory.endSession()
@@ -541,22 +600,30 @@ final class AppStore {
             token = UUID().uuidString + UUID().uuidString
             connectionGeneration = UUID()
             let attempt = connectionGeneration
-            let startingLine = configuration.activeConnection
+            let startingLine = startingConfiguration.activeConnection
             let startingCompany = companyConfiguration
+            if !restoringNetwork { failoverMonitor = NodeFailoverMonitor() }
             sessionSubscriptionNode = node
-            phase = test ? "connecting" : "preparingService"
-            show("正在准备透明 App 分流服务。")
+            startingRules = rules
+            proxyScope = scope
+            phase = test || explicitProxy ? "connecting" : "preparingService"
+            if explicitProxy {
+                companyReservation = nil
+                show("正在开启本机代理，系统网络设置保持不变。")
+            } else {
+                show(test ? "正在准备线路测试。" : "正在准备透明 App 分流服务。")
+            }
             password = ""
             Task {
                 guard connectionGeneration == attempt else { return }
                 do {
                     try await networkService.assertTestHostAvailable()
-                    if !test {
+                    if !test && !explicitProxy {
                         guard connectionGeneration == attempt, phase == "preparingService" else { return }
                         self.companyReservation = nil
                         var access = startingCompany
                         if protectCompany { access.accessMode = .vpn }
-                        if access.accessMode != .off || self.hasCompanyScope {
+                        if access.accessMode != .off || self.hasCompanyScope(in: startingConfiguration) {
                             guard companyConfigurationReadable else { throw CompanyConnectionError.invalid("请先处理公司连接配置读取错误。") }
                             let mode = access.accessMode
                             let approvals = mode == .vpn ? self.companyLocalCandidates : []
@@ -564,7 +631,7 @@ final class AppStore {
                                 throw CompanyConnectionError.invalid("公司网段与本地网络重叠。请在公司网络卡片确认本次直连例外，或选择公司内网直连。")
                             }
                             do {
-                                var reservation = try CompanyGatewayResolver.reservation(access, configuration: configuration, primaryNode: node)
+                                var reservation = try CompanyGatewayResolver.reservation(access, configuration: startingConfiguration, primaryNode: node)
                                 reservation.localApprovals = approvals.isEmpty ? nil : approvals
                                 companyReservation = reservation
                                 companyLocalApproval = []
@@ -587,7 +654,7 @@ final class AppStore {
                     }
                     guard connectionGeneration == attempt else { return }
                     if restoringNetwork && (
-                        updateOperationBlocked || configuration.activeConnection != startingLine ||
+                        updateOperationBlocked || runtimeConfiguration.activeConnection != startingLine ||
                         companyConfiguration != startingCompany
                     ) {
                         sessionSubscriptionNode = nil
@@ -596,8 +663,8 @@ final class AppStore {
                     }
                     guard phase == "preparingService" || phase == "connecting" else { finishStopping(); return }
                     phase = "connecting"
-                    if let node { try transport.start(node: node, token: token) }
-                    else { try transport.start(profile: configuration.profile, password: secret, token: token) }
+                    if let node { try transport.start(node: node, token: token, localProxyOnly: explicitProxy) }
+                    else { try transport.start(profile: startingConfiguration.profile, password: secret, token: token) }
                 } catch {
                     guard connectionGeneration == attempt else { return }
                     sessionSubscriptionNode = nil
@@ -611,6 +678,7 @@ final class AppStore {
         }
     }
     func disconnect(source: DisconnectTrigger = .unknown) {
+        cancelBackupCheck()
         company?.primaryStopping()
         guard busy else { return }
         cancelNetworkRecovery()
@@ -621,6 +689,7 @@ final class AppStore {
         stopAll()
     }
     private func stopAll() {
+        cancelBackupCheck()
         guard !isStopping else { finishStopping(); return }
         company?.primaryStopping()
         sessionCompanyProfileID = nil
@@ -637,12 +706,22 @@ final class AppStore {
         stopDeadline = .now.advanced(by: .seconds(25))
         cleanupDeadline = nil
         nextCleanupCheck = nil
-        phase = "stopping"; route.stop(); transport.stop()
+        phase = "stopping"
+        localProxyPort = nil
+        startingRules = nil
+        proxyScope = nil
+        proxyLogin?.clearCopy()
+        proxyLogin = nil
+        proxyFront.stop()
+        route.stop()
+        transport.stop()
+        token = ""
+        socksPort = 0
         finishStopping()
     }
     private var isStopping: Bool { phase == "stopping" || phase == "cleanupPending" }
     private var localSessionActive: Bool {
-        route.isRunning || transport.isRunning || companyTransport.isRunning || company.hasLiveTransport
+        route.isRunning || transport.isRunning || proxyFront.isRunning || companyTransport.isRunning || company.hasLiveTransport
     }
 
     var needsTerminationWait: Bool {
@@ -665,7 +744,7 @@ final class AppStore {
                     completion(false)
                     return
                 }
-                guard !self.route.isRunning, !self.transport.childIsRunning, !self.companyTransport.childIsRunning,
+                guard !self.route.isRunning, !self.transport.childIsRunning, !self.proxyFront.childIsRunning, !self.companyTransport.childIsRunning,
                       !self.networkService.working, !self.cleanupChecking else { return }
                 switch probe.withLock({ $0 }) {
                 case .checking: return
@@ -772,6 +851,39 @@ final class AppStore {
             }
         }
     }
+    func copyLocalProxyPassword() {
+        guard localProxyOnly, phase == "connected", localProxyPort != nil, let proxyLogin else { return }
+        if proxyLogin.copy() { show("临时密码已复制。60 秒后清除这次复制的内容。") }
+        else { show("无法复制临时密码，请重试。", error: true) }
+    }
+
+    private func handleProxyFront(_ event: TransportEvent) {
+        switch event.event {
+        case "ready":
+            guard phase == "connecting", !testOnly, localProxyOnly, proxyLogin != nil else { return }
+            guard let port = event.port, port > 1023, port != socksPort else {
+                show("本机代理地址不可用，已停止当前线路。", error: true)
+                stopFailed = true
+                stopAll()
+                return
+            }
+            localProxyPort = port
+            phase = "connected"
+            show("已开启 HTTP 和 SOCKS5 代理。请在需要使用的 App 中填写地址和临时密码。")
+        case "quarantined":
+            quarantineNetwork()
+            finishStopping()
+        case "error", "stopped":
+            if isStopping { finishStopping(); return }
+            guard localProxyOnly, ["connecting", "connected", "reconnecting"].contains(phase) else { return }
+            if localProxyPort != nil { reportUnexpectedDisconnect(source: 3) }
+            else { show("本机代理未能启动，已停止当前线路。", error: true) }
+            stopFailed = true
+            stopAll()
+        default: break
+        }
+    }
+
     func handle(_ event: TransportEvent) {
         switch event.event {
         case "diagnostic":
@@ -787,26 +899,48 @@ final class AppStore {
             transportRecovering = false
             disconnectReason = .unknown
             if phase == "reconnecting" { phase = "connected" }
-            refreshPublicIP()
+            if !localProxyOnly || testOnly { refreshPublicIP() }
             show("隧道连接已恢复。")
         case "ready":
-            guard phase == "connecting", let port = event.port else { return }
+            guard phase == "connecting", !proxyFront.isRunning else { return }
+            guard let port = event.port, port > 0 else {
+                show("线路没有提供可用的代理端口，已停止连接。", error: true)
+                stopFailed = true
+                stopAll()
+                return
+            }
+            let active = runtimeConfiguration
+            defer { startingRules = nil; proxyScope = nil }
             socksPort = port; addresses = event.addresses ?? []; connectedAt = Date()
             if !testOnly {
-                trafficHistory.beginSession(profileID: configuration.activeProfileID, name: configuration.activeConnection.displayName)
+                trafficHistory.beginSession(profileID: active.activeProfileID, name: active.activeConnection.displayName)
             }
-            if testOnly { phase = "testing"; show(configuration.activeConnection.subscription == nil ? "VPN 隧道已建立；应用分流尚未启用。" : "节点代理已就绪，尚未启用 App 分流。") }
-            else {
+            if testOnly { phase = "testing"; show(active.activeConnection.subscription == nil ? "VPN 隧道已建立；应用分流尚未启用。" : "节点代理已就绪，尚未启用 App 分流。") }
+            else if active.activeConnection.localProxyOnly {
+                do {
+                    let login = LocalProxyLogin()
+                    proxyLogin = login
+                    try proxyFront.startProxy(port: port, token: token, password: login.password,
+                                              rules: active.effectiveDirectDomains, ruleSet: startingRules,
+                                              company: proxyScope)
+                } catch {
+                    show(error.localizedDescription, error: true)
+                    stopFailed = true
+                    stopAll()
+                }
+                return
+            } else {
                 phase = "authorizing"
                 do {
                     guard let gateway = event.gateway else { throw CocoaError(.fileReadCorruptFile) }
                     companyReservation = try route.start(
-                        port: port, token: token, apps: configuration.routingApplications,
-                        gateway: gateway, runtime: transport.runtimeURL, mode: configuration.routingMode,
-                        directDomains: configuration.effectiveDirectDomains,
-                        remoteNetworks: usesCompanyRoutes ? configuration.activeConnection.remoteNetworks : [],
-                        company: companyReservation, directApps: configuration.excludedApplications,
-                        boundGateway: configuration.activeConnection.subscription == nil ? nil : event.boundGateway)
+                        port: port, token: token, apps: active.routingApplications,
+                        gateway: gateway, runtime: transport.runtimeURL, mode: active.routingMode,
+                        directDomains: active.effectiveDirectDomains,
+                        remoteNetworks: active.activeConnection.usesCompanyRoutes ? active.activeConnection.remoteNetworks : [],
+                        company: companyReservation, directApps: active.excludedApplications,
+                        boundGateway: active.activeConnection.subscription == nil ? nil : event.boundGateway,
+                        directAppDNS: active.activeConnection.usesDirectAppDNS, ruleSet: startingRules)
                 }
                 catch { show(error.localizedDescription, error: true); stopFailed = true; stopAll() }
             }
@@ -900,6 +1034,7 @@ final class AppStore {
         if state == "ready" && phase == "authorizing" {
             routeReported = true
             phase = transportRecovering ? "reconnecting" : "connected"
+            considerBackup()
             if !networkRecoveryActive { show(configuration.routingMode.title + "已启用，应用无需配置代理。") }
         } else if ["failed", "serviceFailed"].contains(state) {
             if confirmed, beginNetworkRecovery() { return }
@@ -988,6 +1123,7 @@ final class AppStore {
     }
 
     private func cancelNetworkRecovery() {
+        lineSwitch = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         networkRecoveryActive = false
@@ -1053,5 +1189,99 @@ extension AllowedApplication {
         } else {
             return ApplicationCatalog.executable(at: url)
         }
+    }
+}
+
+// A switch and physical network recovery share the same cancellation and
+// teardown fences. Never start another owner until the old route has exited.
+extension AppStore {
+    func preflightSwitch(_ value: Configuration, company: CompanyReservation?) throws {
+        let rules = try file.ruleSetCache.snapshot(for: value)
+        if value.enabledRuleSets != configuration.enabledRuleSets {
+            _ = try file.ruleSetCache.snapshot(for: configuration)
+        }
+        try route.preflight(value, company: company, ruleSet: rules?.manifest)
+    }
+
+    func startLineSwitch(_ change: LineSwitch, previousPassword: String?, targetPassword: String?) {
+        lineSwitch = change
+        networkRecoveryActive = true
+        stopFailed = false
+        stopAll()
+        guard lineSwitch?.id == change.id else { return }
+        show(change.detail)
+        networkRecoveryTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performLineSwitch(change, previousPassword: previousPassword, targetPassword: targetPassword)
+        }
+    }
+
+    private func performLineSwitch(_ change: LineSwitch, previousPassword: String?, targetPassword: String?) async {
+        func current() -> Bool { !Task.isCancelled && networkRecoveryActive && lineSwitch?.id == change.id }
+        defer {
+            if current() {
+                lineSwitch = nil
+                networkRecoveryActive = false
+                networkRecoveryTask = nil
+            }
+        }
+        guard await waitForSwitchCleanup(), current(), switchInputsUnchanged(change) else {
+            if current() { show("原线路尚未完成清理或配置已变化，已停止切换。", error: true) }
+            return
+        }
+        var failure = "新线路未通过连接检查"
+        if await trySwitchConnection(node: change.target, password: targetPassword, verify: true), current() {
+            do {
+                try commitLineSwitch(change)
+                if change.automatic {
+                    show("已临时切至备用节点 \(change.target?.name ?? "")。下次手动连接仍使用主节点。")
+                } else { show("已重连，更改已保存。") }
+                return
+            } catch { failure = "新配置未能保存" }
+        }
+        guard current() else { return }
+        lineSwitch?.restoring = true
+        if !isStopping { stopFailed = false; stopAll() }
+        guard await waitForSwitchCleanup(), current(), switchInputsUnchanged(change) else {
+            if current() { show("\(failure)，清理未确认或配置已变化，请检查后手动连接。", error: true) }
+            return
+        }
+        let restored = await trySwitchConnection(node: change.previous, password: previousPassword, verify: false)
+        guard current() else { return }
+        if restored {
+            show("\(failure)，已重建原线路。原配置保持不变。", error: true)
+        } else {
+            if !isStopping { stopFailed = true; stopAll() }
+            if current() { show("\(failure)，恢复原线路也未成功，请手动连接。", error: true) }
+        }
+    }
+
+    private func waitForSwitchCleanup() async -> Bool {
+        let limit = ContinuousClock.now.advanced(by: .seconds(27))
+        while phase == "stopping", !Task.isCancelled, ContinuousClock.now < limit {
+            finishStopping()
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
+        }
+        return !Task.isCancelled && !awaitingRouteCleanup && !localSessionActive && !recoveryRequired &&
+            !company.isRunning && !company.busy && ["idle", "failed"].contains(phase)
+    }
+
+    private func trySwitchConnection(node: SubscriptionNode?, password: String?, verify: Bool) async -> Bool {
+        guard !Task.isCancelled,
+              startConnection(test: false, restoringNetwork: true, node: node, reconnectPassword: password) else { return false }
+        let limit = ContinuousClock.now.advanced(by: .seconds(40))
+        while !Task.isCancelled, !updateOperationBlocked, !recoveryRequired, ContinuousClock.now < limit {
+            if phase == "connected", routeSnapshot?.state == "ready" {
+                // A private AnyConnect gateway need not offer public internet.
+                if !verify || node == nil { return true }
+                if let health = pathHealth {
+                    if health.state == "reachable", health.proxyHTTPS.result == "ok", health.proxyDoH.result == "ok" { return true }
+                    if health.state == "degraded" { return false }
+                }
+            }
+            if isStopping || ["failed", "idle"].contains(phase) { return false }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
+        }
+        return false
     }
 }

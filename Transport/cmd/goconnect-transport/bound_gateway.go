@@ -22,7 +22,7 @@ func publicNodeIPv4(gateway string) bool {
 	return ip[0] != 0 && ip[0] < 224 && !(ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
 }
 
-func bindSubscriptionGateway(proxy map[string]any, gateway string, network func(string) (originalNetwork, error)) *boundGatewayState {
+func bindSubscriptionGateway(proxy map[string]any, gateway string, network func() (originalNetwork, error)) *boundGatewayState {
 	if (proxy["type"] != "hysteria2" && proxy["type"] != "vless") || proxy["udp"] == false || !publicNodeIPv4(gateway) {
 		return nil
 	}
@@ -40,7 +40,7 @@ func bindSubscriptionGateway(proxy map[string]any, gateway string, network func(
 	if port == 0 {
 		return nil
 	}
-	n, err := network("")
+	n, err := network()
 	hop, parseErr := netip.ParseAddr(n.Gateway)
 	if err != nil || !physicalInterface.MatchString(n.Interface) || parseErr != nil || !hop.Is4() {
 		return nil

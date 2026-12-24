@@ -1,13 +1,14 @@
 import SwiftUI
+import GoConnectCore
 
 struct DirectRulesView: View {
     let store: AppStore
 
     var body: some View {
-        let connection = store.configuration.activeConnection
+        let connection = store.routingEditorConfiguration.activeConnection
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 8) {
-                PageHeading(title: "直连域名与 IP", subtitle: "当前线路 · \(connection.displayName)")
+                PageHeading(title: "直连域名与 IP", subtitle: "\(store.routingDraft == nil ? "当前线路" : "草稿线路") · \(connection.displayName)")
                 if let reason = store.directRulesReadOnlyReason {
                     Label(reason, systemImage: "lock")
                         .font(.callout)
@@ -18,13 +19,16 @@ struct DirectRulesView: View {
             .padding(.top, AppTheme.pagePadding)
 
             Form {
+                RuleSetLibrarySection(store: store)
                 DomainRulesEditor(
-                    readRules: { store.configuration.directDomains },
+                    targetName: connection.displayName,
+                    readSources: { DirectRuleSource.available(in: store.routingEditorConfiguration, excluding: connection.id) },
+                    readRules: { store.routingEditorConfiguration.directDomains },
                     writeRules: { try store.saveDirectRules($0, for: connection.id) },
                     readOnly: !store.canEditActiveDirectRules,
-                    savesImmediately: true
+                    savesImmediately: store.routingDraft == nil
                 )
-                .id(connection.id)
+                .id(store.routingDraft?.id ?? connection.id)
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)

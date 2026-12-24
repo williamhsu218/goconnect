@@ -101,6 +101,7 @@ if [[ "$VERIFY" == 1 ]]; then
   python3 script/test_signing.py
   python3 script/test_prepare_update.py
   python3 script/test_app_child_core_scope.py
+  python3 script/test_live_process_core.py
   python3 script/test_build_mihomo.py
   python3 script/test_prepare_release_sources.py
   python3 script/test_preview_ui.py

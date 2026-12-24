@@ -18,7 +18,7 @@ struct ProfilesView: View {
             conn.displayName.localizedCaseInsensitiveContains(trimmed) ||
             conn.profile.server.localizedCaseInsensitiveContains(trimmed) ||
             (conn.subscription?.nodeName.localizedCaseInsensitiveContains(trimmed) == true) ||
-            conn.routingMode.title.localizedCaseInsensitiveContains(trimmed)
+            conn.connectionSummary.localizedCaseInsensitiveContains(trimmed)
         }
     }
 
@@ -27,15 +27,21 @@ struct ProfilesView: View {
         return draft.id
     }
 
+    private var editingBlocked: Bool { store.routingDraft != nil || store.switchInProgress }
+
     var body: some View {
         HSplitView {
             masterPane
                 .frame(minWidth: 220, idealWidth: 240, maxWidth: 300)
+                .disabled(editingBlocked)
             detailPane
                 .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
             ensureProfileSelected()
+        }
+        .onChange(of: editingBlocked) { _, blocked in
+            if !blocked { ensureProfileSelected() }
         }
         .onChange(of: store.profileDraft == nil) { _, isNil in
             if isNil {
@@ -95,7 +101,7 @@ struct ProfilesView: View {
 
                 InlineSearchField(prompt: "搜索线路", text: $searchText)
 
-                if store.busy {
+                if store.busy && !editingBlocked {
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle")
                             .font(.system(size: 11))
@@ -195,7 +201,13 @@ struct ProfilesView: View {
 
     private var detailPane: some View {
         Group {
-            if let draft = store.profileDraft {
+            if editingBlocked {
+                ContentUnavailableView(
+                    store.switchInProgress ? "正在重连" : "正在编辑分流草稿",
+                    systemImage: store.switchInProgress ? "arrow.triangle.2.circlepath" : "square.and.pencil",
+                    description: Text(store.switchInProgress ? "重连结束后可以编辑线路。" : "请先应用或放弃草稿，再编辑线路。")
+                )
+            } else if let draft = store.profileDraft {
                 ProfileEditorView(
                     store: store,
                     draft: Binding(
@@ -228,7 +240,7 @@ struct ProfilesView: View {
     }
 
     private func ensureProfileSelected() {
-        guard store.page == .profiles else { return }
+        guard store.page == .profiles, !editingBlocked else { return }
         guard store.profileDraft == nil else {
             selectedProfileID = store.profileDraft?.id
             return
@@ -338,6 +350,13 @@ private struct ProfileMasterCard: View {
     let canDelete: Bool
     private var inUse: Bool { isActive && isBusy }
 
+    private var ruleSummary: String {
+        let manual = "\(connection.directDomains.count) 条"
+        if !connection.ruleSetIDs.isEmpty { return "手动 \(manual) · \(connection.ruleSetIDs.count) 组" }
+        if connection.localProxyOnly { return "手动 \(manual)" }
+        return "\(manual)规则 · \(connection.excludedApplications.count) 个直连"
+    }
+
     private var subtitleText: String {
         if let sub = connection.subscription {
             return "订阅 · \(sub.nodeName)"
@@ -379,11 +398,14 @@ private struct ProfileMasterCard: View {
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    ModeBadge(mode: connection.routingMode)
+                    if connection.localProxyOnly { Text("仅本机代理").font(.caption).foregroundStyle(.secondary) }
+                    else { ModeBadge(mode: connection.routingMode) }
                     Spacer()
-                    Text("\(connection.directDomains.count) 条规则 · \(connection.excludedApplications.count) 个直连")
+                    Text(ruleSummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(ruleSummary)
                 }
             }
             .padding(.vertical, 7)

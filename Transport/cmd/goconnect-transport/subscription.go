@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -70,13 +72,20 @@ func parseSubscription(data []byte) ([]subscriptionNode, error) {
 			return nil, errors.New("duplicate or missing node name")
 		}
 		names[name] = true
-		if !strings.Contains("|anytls|hysteria2|vmess|vless|trojan|ss|socks5|http|", "|"+kind+"|") {
+		switch kind {
+		case "anytls", "hysteria2", "vmess", "vless", "trojan", "ss", "socks5", "http":
+		default:
 			continue
 		}
-		if plugin, ok := raw["plugin"].(string); ok && plugin != "" {
+		// This core runs a single selected node. Dropping a named upstream
+		// would silently bypass a required hop and change the connection.
+		if dialer, present := raw["dialer-proxy"]; present && dialer != "" && dialer != "DIRECT" {
 			continue
 		}
-		if network, ok := raw["network"].(string); ok && network != "" && network != "tcp" && network != "ws" && network != "grpc" {
+		if plugin, present := raw["plugin"]; present && plugin != "" {
+			continue
+		}
+		if network, present := raw["network"]; present && network != "" && network != "tcp" && network != "ws" && network != "grpc" {
 			continue
 		}
 		safe := map[string]any{}
@@ -291,7 +300,11 @@ func fetchSubscriptionData(ctx context.Context, rawURL string) (subscriptionData
 	}
 	nodes, err := parseSubscription(data)
 	if err != nil {
-		fail("需要包含 proxies 的 Clash YAML 订阅。已保留上次内容。")
+		if errors.Is(err, errNoSupportedNodes) {
+			fail("订阅中没有可独立使用的受支持节点。已保留上次内容。")
+		} else {
+			fail("需要包含 proxies 的 Clash YAML 订阅。已保留上次内容。")
+		}
 		return subscriptionData{}, err
 	}
 	return subscriptionData{Name: "新订阅", URL: rawURL, Nodes: nodes, Updated: time.Now().Unix(), UserInfo: resp.Header.Get("subscription-userinfo"), UnsupportedCount: subscriptionUnsupported(data, nodes)}, nil
@@ -309,11 +322,12 @@ func subscriptionSession(parent context.Context) (err error) {
 		return errors.New("invalid request")
 	}
 	var r struct {
-		Node          subscriptionNode `json:"node"`
-		Token         string           `json:"token"`
-		TestInterface string           `json:"testInterface,omitempty"`
+		Node           subscriptionNode `json:"node"`
+		Token          string           `json:"token"`
+		TestInterface  string           `json:"testInterface,omitempty"`
+		LocalProxyOnly bool             `json:"localProxyOnly,omitempty"`
 	}
-	if json.Unmarshal(line, &r) != nil || len(r.Token) < 32 {
+	if json.Unmarshal(line, &r) != nil || len(r.Token) < 32 || (r.LocalProxyOnly && !validCompanyProxyToken(r.Token)) {
 		return errors.New("invalid node")
 	}
 	// Re-apply the whitelist even when reading our own cache.
@@ -346,13 +360,16 @@ func subscriptionSession(parent context.Context) (err error) {
 	if e != nil || len(ips) == 0 {
 		return errors.New("resolve node")
 	}
-	gateway, e := subscriptionGateway(ips)
+	// Reuse a single physical-default snapshot for family selection and
+	// interface binding. A single-address node need not look it up twice.
+	primary := sync.OnceValues(func() (originalNetwork, error) { return primaryPhysicalNetwork("") })
+	gateway, e := subscriptionGateway(ips, primary)
 	if e != nil {
 		return e
 	}
 	var bound *boundGatewayState
 	if r.TestInterface == "" {
-		bound = bindSubscriptionGateway(proxy, gateway, primaryPhysicalNetwork)
+		bound = bindSubscriptionGateway(proxy, gateway, primary)
 	}
 	proxy["server"] = gateway
 	proxy["name"] = "Selected"
@@ -374,15 +391,28 @@ func subscriptionSession(parent context.Context) (err error) {
 			proxy["servername"] = host
 		}
 	}
-	port, e := freePort()
-	if e != nil {
-		return e
+	var port uint16
+	if !r.LocalProxyOnly {
+		port, e = freePort()
+		if e != nil {
+			return e
+		}
 	}
 	controllerPort, e := freePort()
 	if e != nil || controllerPort == port {
 		return errors.New("statistics port unavailable")
 	}
-	cfg := map[string]any{"mode": "rule", "log-level": "silent", "ipv6": true, "allow-lan": false, "bind-address": "127.0.0.1", "socks-port": port, "authentication": []string{"goconnect:" + r.Token}, "dns": map[string]any{"enable": false}, "tun": map[string]any{"enable": false}, "profile": map[string]any{"store-selected": false}, "proxies": []map[string]any{proxy}, "rules": []string{"MATCH,Selected"}}
+	cfg := map[string]any{"mode": "rule", "log-level": "silent", "ipv6": true, "allow-lan": false, "bind-address": "127.0.0.1", "dns": map[string]any{"enable": false}, "tun": map[string]any{"enable": false}, "profile": map[string]any{"store-selected": false}, "proxies": []map[string]any{proxy}, "rules": []string{"MATCH,Selected"}}
+	var announcement *proxyAnnouncement
+	if r.LocalProxyOnly {
+		cfg["listeners"] = tcpProxyListener("GoConnectUpstream", "socks", r.Token)
+		cfg["log-level"] = "info"
+		cfg["find-process-mode"] = "off"
+		announcement = newProxyAnnouncement("SOCKS[GoConnectUpstream]")
+	} else {
+		cfg["socks-port"] = port
+		cfg["authentication"] = []string{"goconnect:" + r.Token}
+	}
 	configureSubscriptionDNS(cfg, proxy)
 	cfg["external-controller"] = net.JoinHostPort("127.0.0.1", strconv.Itoa(int(controllerPort)))
 	cfg["secret"] = r.Token
@@ -396,7 +426,9 @@ func subscriptionSession(parent context.Context) (err error) {
 		return e
 	}
 	path := filepath.Join(dir, "config.json")
-	if e = os.WriteFile(path, data, 0600); e != nil {
+	if r.LocalProxyOnly {
+		path = "-"
+	} else if e = os.WriteFile(path, data, 0600); e != nil {
 		return e
 	}
 	self, _ := os.Executable()
@@ -404,6 +436,10 @@ func subscriptionSession(parent context.Context) (err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C"}
 	cmd.Stdout = io.Discard
+	if r.LocalProxyOnly {
+		cmd.Stdin = bytes.NewReader(data)
+		cmd.Stdout = announcement
+	}
 	cmd.Stderr = io.Discard
 	if e = cmd.Start(); e != nil {
 		return e
@@ -415,30 +451,40 @@ func subscriptionSession(parent context.Context) (err error) {
 			err = e
 		}
 	}()
-	ready := false
-	for i := 0; i < 100; i++ {
-		select {
-		case e := <-done:
-			done <- e
-			if e == nil {
-				e = errors.New("core ended")
-			}
-			return e
-		case <-ctx.Done():
+	if r.LocalProxyOnly {
+		port, e = announcement.wait(ctx, done, r.Token)
+		if ctx.Err() != nil {
 			return nil
-		default:
 		}
-		c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))), 100*time.Millisecond)
-		if e == nil {
-			c.Close()
-			ready = true
-			break
+		if e != nil {
+			return e
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !ready {
-		cancel()
-		return errors.New("core not ready")
+	} else {
+		ready := false
+		for i := 0; i < 100; i++ {
+			select {
+			case e := <-done:
+				done <- e
+				if e == nil {
+					e = errors.New("core ended")
+				}
+				return e
+			case <-ctx.Done():
+				return nil
+			default:
+			}
+			c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))), 100*time.Millisecond)
+			if e == nil {
+				c.Close()
+				ready = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !ready {
+			cancel()
+			return errors.New("core not ready")
+		}
 	}
 	emit(map[string]any{"event": "ready", "port": port, "gateway": gateway, "addresses": []string{}, "boundGateway": bound})
 	stopMetrics := monitorNodeTotals(ctx, controllerPort, r.Token, emit)
@@ -455,17 +501,33 @@ func subscriptionSession(parent context.Context) (err error) {
 	}
 }
 
-// Prefer IPv4 to preserve established dual-stack behavior, while allowing AAAA-only nodes.
-func subscriptionGateway(ips []net.IP) (string, error) {
+// Keep the resolver's order within each family. The physical route lookup
+// tries IPv4 first, so an IPv6 default means the IPv4 path was unavailable.
+func subscriptionGateway(ips []net.IP, primary func() (originalNetwork, error)) (string, error) {
+	var v4, v6 net.IP
 	for _, ip := range ips {
-		if ip.To4() != nil {
-			return ip.String(), nil
+		// Retain explicit local proxy endpoints, including loopback fixtures.
+		if !ip.IsGlobalUnicast() && !ip.IsLoopback() {
+			continue
+		}
+		if a := ip.To4(); a != nil {
+			if v4 == nil && a[0] != 0 && a[0] < 224 {
+				v4 = a
+			}
+		} else if v6 == nil {
+			v6 = ip
 		}
 	}
-	for _, ip := range ips {
-		if ip.To16() != nil && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLinkLocalUnicast() {
-			return ip.String(), nil
+	if v4 != nil && v6 != nil {
+		if path, err := primary(); err == nil && gatewayTableFamily(path.Gateway) == "inet6" {
+			return v6.String(), nil
 		}
+	}
+	if v4 != nil {
+		return v4.String(), nil
+	}
+	if v6 != nil {
+		return v6.String(), nil
 	}
 	return "", errors.New("resolve node: no usable address")
 }

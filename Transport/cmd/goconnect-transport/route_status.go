@@ -44,6 +44,7 @@ type routeSnapshot struct {
 	RoutingMode     string              `json:"routingMode,omitempty"`
 	TailscaleActive bool                `json:"tailscaleActive"`
 	TailscaleRoutes int                 `json:"tailscaleRoutes"`
+	FakeIPPool      string              `json:"fakeIPPool,omitempty"`
 
 	// Positive acknowledgement only after the controller, DNS, routes, core and journal are gone.
 	CleanupConfirmed bool `json:"cleanupConfirmed,omitempty"`

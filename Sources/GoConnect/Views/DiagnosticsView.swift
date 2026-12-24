@@ -38,11 +38,11 @@ struct DiagnosticsView: View {
                     }
                 }
 
-                if store.companyAccessMode == .direct {
+                if !store.localProxyOnly && store.companyAccessMode == .direct {
                     GroupBox("公司网络") {
                         Text("公司内网直连 · 使用原网络 DNS").frame(maxWidth: .infinity, alignment: .leading).padding(8)
                     }
-                } else if store.companyAccessMode == .vpn {
+                } else if !store.localProxyOnly && store.companyAccessMode == .vpn {
                     GroupBox("公司副连接") {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("连接：" + store.company.statusTitle + " · 路由：" + companyRouteTitle)
@@ -71,10 +71,15 @@ struct DiagnosticsView: View {
                             statusRow("连接模式", value: store.accessTitle, good: nil)
                                 .padding(.vertical, 8)
                             Divider()
+                            if let pool = store.routeSnapshot?.fakeIPPool {
+                                statusRow("DNS 临时地址池", value: pool, good: nil)
+                                    .padding(.vertical, 8)
+                                Divider()
+                            }
                             statusRow("Tailscale", value: store.routeSnapshot.map { $0.tailscaleActive == true ? "已识别" : "未发现" } ?? "暂无会话数据", good: nil)
                                 .padding(.vertical, 8)
                             Divider()
-                            statusRow("网络接管", value: store.routeSnapshot?.captureMode == "transparent-routes" ? "系统路由 → TUN" : "暂无接管数据", good: nil)
+                            statusRow("网络接管", value: store.localProxyPort != nil ? "仅本机代理，未接管" : store.routeSnapshot?.captureMode == "transparent-routes" ? "系统路由 → TUN" : "暂无接管数据", good: nil)
                                 .padding(.vertical, 8)
                             if let health = store.pathHealth {
                                 if let detail = health.diagnosticDetail {
@@ -326,7 +331,8 @@ struct NetworkServiceCard: View {
                         Text(
                             service.working ? "正在处理，请完成系统授权。GoConnect 不会保存管理员密码。" :
                             isReady ? "授权有效：普通连接与分流变更无需重复输入管理员密码。" :
-                            service.status.state == "notInstalled" ? "尚未安装：首次运行需要安装特权网络服务，以配置系统 TUN 虚拟网卡与路由。" :
+                            store.localProxyOnly ? "仅本机代理无需安装网络服务。使用 VPN 分流时再按需安装或更新。" :
+                            service.status.state == "notInstalled" ? "首次使用 VPN 分流需安装网络服务。仅本机代理无需安装。" :
                             service.status.state == "needsUpdate" ? "需要更新：检测到新版本网络服务组件，建议更新以确保稳定性与安全性。" :
                             "首次安装或后台组件升级时需要授权；普通连接无需重复输入管理员密码。"
                         )

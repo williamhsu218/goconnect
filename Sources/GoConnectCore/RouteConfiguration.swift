@@ -4,9 +4,14 @@ import Foundation
 public struct BoundGateway: Codable, Sendable, Equatable {
     public let interface: String
     public let port: UInt16
+    public init(interface: String, port: UInt16) {
+        self.interface = interface
+        self.port = port
+    }
 }
 
 public struct RouteSession: Codable {
+    public static let maximumBytes = 65_536
     public var boundGateway: BoundGateway?
     public var company: CompanyReservation?
     public var transparentRouting = true
@@ -19,6 +24,8 @@ public struct RouteSession: Codable {
     public var socksPort: UInt16
     public var appPaths: [String]
     public var directAppPaths: [String] = []
+    public var directAppDNS: Bool?
+    public var ruleSet: RuleSetManifest?
     public var gateway: String
     public var routingMode: RoutingMode
     public var directDomains: [DomainRule]

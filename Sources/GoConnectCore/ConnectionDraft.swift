@@ -14,6 +14,7 @@ public struct ConnectionDraft: Equatable, Identifiable, Sendable {
     public init(copying source: SavedConnection? = nil) {
         original = nil
         connection = source ?? SavedConnection()
+        connection.failover = nil
         connection.profile.id = UUID()
         connection.profile.rememberPassword = false
         connection.profile.name = source.map { $0.displayName + " 副本" } ?? ""
@@ -27,6 +28,7 @@ public struct ConnectionDraft: Equatable, Identifiable, Sendable {
             || connection.profile.rememberPassword || connection.routingMode != .whitelist
             || connection.companyRoutesEnabled || connection.accessMode != .applicationProxy || !connection.automaticRemoteNetworks || !connection.remoteNetworks.isEmpty
             || !connection.applications.isEmpty || !connection.excludedApplications.isEmpty || !connection.directDomains.isEmpty
+            || connection.directAppDNS || connection.localProxyOnly || !connection.ruleSetIDs.isEmpty
     }
 }
 
@@ -55,6 +57,8 @@ extension Configuration {
                   connections[index].accessMode == original.accessMode,
                   connections[index].companyRoutesEnabled == original.companyRoutesEnabled,
                   connections[index].directDomains == original.directDomains,
+                  connections[index].directAppDNS == original.directAppDNS,
+                  connections[index].localProxyOnly == original.localProxyOnly,
                   connections[index].automaticRemoteNetworks == original.automaticRemoteNetworks,
                   connections[index].remoteNetworks == original.remoteNetworks else {
                 throw ConfigurationError.profileChanged
@@ -65,6 +69,8 @@ extension Configuration {
             connections[index].accessMode = edited.accessMode
             connections[index].companyRoutesEnabled = edited.companyRoutesEnabled
             connections[index].directDomains = edited.directDomains
+            connections[index].directAppDNS = edited.directAppDNS
+            connections[index].localProxyOnly = edited.localProxyOnly
             connections[index].automaticRemoteNetworks = edited.automaticRemoteNetworks
             connections[index].remoteNetworks = edited.remoteNetworks
         } else {

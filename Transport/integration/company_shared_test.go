@@ -171,7 +171,7 @@ func TestInstalledSharedCompanyRouteAndProxy(t *testing.T) {
 			t.Error("proxy cleanup timeout")
 		}
 	}()
-	json.NewEncoder(input).Encode(map[string]any{"port": upstream.Addr().(*net.TCPAddr).Port, "token": token, "directDomains": []any{}})
+	json.NewEncoder(input).Encode(map[string]any{"password": strings.Repeat("p", 32), "port": upstream.Addr().(*net.TCPAddr).Port, "token": token, "directDomains": []any{}})
 	ev := make(chan map[string]any, 1)
 	go func() {
 		scan := bufio.NewScanner(stdout)
@@ -187,6 +187,7 @@ func TestInstalledSharedCompanyRouteAndProxy(t *testing.T) {
 			t.Fatal("proxy not ready")
 		}
 		proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", int(e["port"].(float64))))
+		proxyURL.User = url.UserPassword("goconnect", strings.Repeat("p", 32))
 		client.Transport = &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}
 	case <-time.After(10 * time.Second):
 		t.Fatal("proxy readiness timeout")

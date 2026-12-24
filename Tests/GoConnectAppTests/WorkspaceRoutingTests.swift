@@ -42,7 +42,7 @@ final class WorkspaceRoutingTests: XCTestCase {
         var duplicate = rule
         duplicate.domain = "*.EXAMPLE.COM."
         XCTAssertThrowsError(try DomainRule.validated([rule, duplicate]))
-        XCTAssertThrowsError(try DomainRule.validated(Array(repeating: rule, count: 257)))
+        XCTAssertThrowsError(try DomainRule.validated(Array(repeating: rule, count: 513)))
         XCTAssertThrowsError(try store.saveDirectRules([rule], for: UUID()))
         XCTAssertThrowsError(try store.saveDirectRules([rule, duplicate], for: id))
 
@@ -67,6 +67,46 @@ final class WorkspaceRoutingTests: XCTestCase {
 
         XCTAssertEqual(store.configuration, previous)
         XCTAssertEqual(try store.file.load(), previous)
+    }
+
+    func testCopyDirectRulesPersistsOnlyAfterConfirmationAndKeepsAll512InSession() throws {
+        let store = makeStore()
+        let rules = try (0..<512).map { try DomainRule("host\($0).example.org") }
+        store.configuration.directDomains = Array(rules.prefix(207))
+        var source = SavedConnection(routingMode: .global)
+        source.profile.name = "来源"
+        source.directDomains = Array(rules.suffix(320))
+        store.configuration.connections.append(source)
+        let original = store.configuration
+        let target = original.activeProfileID
+        try store.file.save(original)
+        let sources = DirectRuleSource.available(in: original, excluding: target)
+        let preview = try DirectRuleImport(copying: XCTUnwrap(sources.first), existing: original.directDomains)
+        XCTAssertEqual(preview.existingCount, 15)
+        XCTAssertEqual(preview.additions.count, 305)
+        XCTAssertEqual(try store.file.load(), original)
+        XCTAssertEqual(store.configuration, original)
+        let merged = try preview.confirmedRules(current: store.configuration.directDomains, sources: sources)
+        store.phase = "connected"
+        XCTAssertThrowsError(try store.saveDirectRules(merged, for: target))
+        XCTAssertEqual(try store.file.load(), original)
+        store.phase = "idle"
+        try store.saveDirectRules(merged, for: target)
+        var expected = original
+        expected.directDomains = rules
+        XCTAssertEqual(try store.file.load(), expected)
+        XCTAssertEqual(store.configuration, expected)
+        XCTAssertThrowsError(try store.saveDirectRules(rules + [DomainRule("extra.example")], for: target))
+        XCTAssertEqual(try store.file.load(), expected)
+
+        var session = RouteSession(ownerPID: 123, controlDirectory: "/tmp/session", token: String(repeating: "a", count: 72),
+                                   socksPort: 12345, appPaths: ["/Applications/Test.app"], gateway: "192.0.2.1",
+                                   directDomains: store.configuration.directDomains)
+        let data = try RouteClient.encodeSession(&session)
+        XCTAssertEqual(try JSONDecoder().decode(RouteSession.self, from: data).directDomains, rules)
+        session.appPaths = [String(repeating: "x", count: 65_536)]
+        XCTAssertThrowsError(try RouteClient.encodeSession(&session))
+        XCTAssertEqual(session.directDomains, rules)
     }
 
     func testRoutingListsKeepIndependentSearchesAndTypeFilters() {

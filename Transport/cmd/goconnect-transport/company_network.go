@@ -207,7 +207,7 @@ func makeSharedCompanyConfig(r routeRequest, device string, port uint16) map[str
 		"dns": map[string]any{"enable": false}, "sniffer": map[string]any{"enable": false},
 		"profile": map[string]any{"store-selected": false, "store-fake-ip": false},
 		"tun":     map[string]any{"enable": true, "stack": "gvisor", "device": device, "mtu": 1400, "auto-route": false, "auto-detect-interface": false, "dns-hijack": []string{}, "inet4-address": []string{systemCaptureAddress + "/30"}, "inet6-address": []string{systemCaptureIPv6 + "/126"}},
-		"proxies": []map[string]any{{"name": "GoConnect", "type": "socks5", "server": "127.0.0.1", "port": r.SOCKSPort, "username": "goconnect", "password": r.Token, "udp": true}}, "rules": rules,
+		"proxies": []map[string]any{localSOCKSProxy(r.SOCKSPort, r.Token)}, "rules": rules,
 	}
 }
 

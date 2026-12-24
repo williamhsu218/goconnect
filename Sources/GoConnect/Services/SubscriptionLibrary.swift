@@ -31,7 +31,7 @@ struct SubscriptionNode: Codable, Equatable, Identifiable, Sendable {
     var proxy: [String: JSONValue]
     var id: String { name }
 }
-struct SubscriptionPayload: Codable, Sendable {
+struct SubscriptionPayload: Codable, Equatable, Sendable {
     var name: String
     var url: String
     var nodes: [SubscriptionNode]
@@ -45,7 +45,7 @@ struct CatalogRefreshSummary: Equatable, Sendable {
     var updatedNodeNames: [String] = []
 }
 
-struct Subscription: Codable, Identifiable, Sendable {
+struct Subscription: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var payload: SubscriptionPayload
     private(set) var retainedNodes: [SubscriptionNode]?
