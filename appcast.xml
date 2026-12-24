@@ -6,16 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/williamhsu218/goconnect/releases</link>
     <description>GoConnect signed updates</description>
     <item>
-      <title>GoConnect 2.2.11</title>
-      <pubDate>Wed, 23 Dec 2026 03:08:22 +0000</pubDate>
-      <sparkle:version>96</sparkle:version>
-      <sparkle:shortVersionString>2.2.11</sparkle:shortVersionString>
+      <title>GoConnect 2.2.12</title>
+      <pubDate>Thu, 24 Dec 2026 07:15:23 +0000</pubDate>
+      <sparkle:version>97</sparkle:version>
+      <sparkle:shortVersionString>2.2.12</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description>改善两台设备共用一个节点时的 WebRTC 分流。代理连接绑定原网卡，应用发往同一地址的 UDP 数据按现有策略处理。可保持 VPN 下载，保存草稿后再确认安装重启。如诊断提示升级网络服务，请按提示完成。</description>
-      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.11/GoConnect-2.2.11-macos-arm64.zip" length="36660568" type="application/octet-stream" sparkle:edSignature="AogNibuDlvNEYMN9pa/CIRtEor4DtjfABLfG1zixozJjBuKwi6AXdnrE3elsiJtoHuHsdXXtvC6u5dDaLTqsDg=="></enclosure>
+      <description>支持连接时编辑分流、共享直连规则和仅本机代理，可按需开启直连应用 DNS 和备用节点。请备份配置，保存草稿后再确认安装。安装会断开 VPN，重启后请按诊断提示升级网络服务。本版未进行已安装新版的系统接管和实网切换验收。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.12/GoConnect-2.2.12-macos-arm64.zip" length="37091639" type="application/octet-stream" sparkle:edSignature="kINdwv2OA5c9GsVgvNAiV/dfm+TUyLKIKrK/fBkG8Ohdd+zcZKlNe9BFN1xmPrwujopOIlQFyeXDb2gwgeFPCg=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: rYM0svGFfCqWD8wB2TVS4nVy5BnV9DTsbp7yc1ugpEt5/5S0leFGdrQFvRm9K/dcR78hMpoogRV6S0aenKT8BA==
-length: 1479
+edSignature: hX50xGBtFx7pq1swmSZQLFtcuPPzFVv/qJ97ZoDXFZs6kDbezN92OVmrPHJYtFeScjSCN2z0j32KHNHOvsTYAQ==
+length: 1518
 -->
