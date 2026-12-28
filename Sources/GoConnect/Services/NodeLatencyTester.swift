@@ -6,7 +6,10 @@ import Darwin
 /// Credentials go through stdin; temporary files are private and always removed.
 @MainActor
 final class NodeLatencyTester {
-    static let testURL = "https://www.gstatic.com/generate_204"
+    enum Target: String, CaseIterable {
+        case google = "https://www.gstatic.com/generate_204"
+        case cloudflare = "https://cp.cloudflare.com/generate_204"
+    }
     private var helper: Process?
     private var curl: Process?
     private var input: Pipe?
@@ -15,6 +18,66 @@ final class NodeLatencyTester {
         try? input?.fileHandleForWriting.close()
         if helper?.isRunning == true { helper?.terminate() }
         if curl?.isRunning == true { curl?.terminate() }
+    }
+
+    /// Only a verified 204 counts. A second target shares the same temporary
+    /// node, never the system proxy or another node. Store one measurement.
+    static func measureTargets(_ probe: (Target) async throws -> NodeLatencyResult) async throws -> NodeLatencyResult {
+        var failures: [NodeLatencyResult] = []
+        for target in Target.allCases {
+            try Task.checkCancellation()
+            var result = try await probe(target)
+            try Task.checkCancellation()
+            switch result.outcome {
+            case .success:
+                if !failures.isEmpty { result.detail = "首个站点未通过，显示 Cloudflare 的 HTTPS 响应延迟。" }
+                return result
+            case .unmeasured, .cancelled: return result
+            case .timeout, .unavailable: failures.append(result)
+            }
+        }
+        if failures.allSatisfy({ $0.outcome == .timeout }) {
+            return NodeLatencyResult(outcome: .timeout, detail: "两个 HTTPS 站点均超时，尚未确认节点可用。")
+        }
+        let details = failures.map { $0.detail ?? $0.label }.joined(separator: "、")
+        return NodeLatencyResult(outcome: .unavailable, detail: "两个站点均未通过检测（\(details)）。")
+    }
+
+    private func probe(_ target: Target, port: UInt16, token: String) async throws -> NodeLatencyResult {
+        let request = Process(), configPipe = Pipe(), response = Pipe()
+        curl = request
+        request.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        request.arguments = ["--disable", "--config", "-"]
+        request.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"]
+        request.standardInput = configPipe; request.standardOutput = response; request.standardError = FileHandle.nullDevice
+        let writer = configPipe.fileHandleForWriting
+        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { try? writer.close(); try? response.fileHandleForReading.close() }
+        try request.run()
+        let config = """
+        url = "\(target.rawValue)"
+        proxy = "socks5h://127.0.0.1:\(port)"
+        proxy-user = "goconnect:\(token)"
+        noproxy = ""
+        connect-timeout = 6
+        max-time = 8
+        silent
+        output = "/dev/null"
+        write-out = "%{http_code} %{time_total}"
+        """
+        try writer.write(contentsOf: Data(config.utf8))
+        try writer.close()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while request.isRunning && ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        // Do not overwrite an unresponsive child with another process.
+        guard !request.isRunning else {
+            return NodeLatencyResult(outcome: .unmeasured, detail: "本机检测程序未及时退出。")
+        }
+        let data = try response.fileHandleForReading.readToEnd() ?? Data()
+        return .parse(curlExitCode: request.terminationStatus, output: String(decoding: data, as: UTF8.self))
     }
 
     func measure(_ node: SubscriptionNode, runtime: URL) async -> NodeLatencyResult {
@@ -44,6 +107,7 @@ final class NodeLatencyTester {
             p.arguments = ["subscription-session"]
             p.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
             p.standardInput = pipe; p.standardOutput = statusOutput; p.standardError = FileHandle.nullDevice
+            guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw CocoaError(.fileWriteUnknown) }
             try p.run()
             let token = UUID().uuidString + UUID().uuidString
             struct Request: Encodable { let node: SubscriptionNode; let token: String; let testInterface: String }
@@ -62,37 +126,14 @@ final class NodeLatencyTester {
                 if port != nil { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            if let port {
-                let (responseURL, responseOutput) = try outputFile("response")
-                let request = Process(), configPipe = Pipe()
-                curl = request
-                request.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-                request.arguments = ["--disable", "--config", "-"]
-                request.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C"]
-                request.standardInput = configPipe; request.standardOutput = responseOutput; request.standardError = FileHandle.nullDevice
-                try request.run()
-                let config = """
-                url = "\(Self.testURL)"
-                proxy = "socks5h://127.0.0.1:\(port)"
-                proxy-user = "goconnect:\(token)"
-                noproxy = ""
-                connect-timeout = 6
-                max-time = 8
-                silent
-                output = "/dev/null"
-                write-out = "%{http_code} %{time_total}"
-                """
-                try configPipe.fileHandleForWriting.write(contentsOf: Data(config.utf8))
-                try configPipe.fileHandleForWriting.close()
-                let began = ContinuousClock.now
-                while request.isRunning && began.duration(to: .now) < .seconds(10) {
-                    try Task.checkCancellation()
-                    try await Task.sleep(for: .milliseconds(100))
+            if let port, port > 0 {
+                result = try await Self.measureTargets { target in
+                    guard p.isRunning else { return NodeLatencyResult(outcome: .unmeasured, detail: "节点测试进程已退出。") }
+                    return try await self.probe(target, port: port, token: token)
                 }
-                if request.isRunning { result = NodeLatencyResult(outcome: .timeout) }
-                else { result = .parse(curlExitCode: request.terminationStatus, output: String(decoding: (try? Data(contentsOf: responseURL)) ?? Data(), as: UTF8.self)) }
+                try Task.checkCancellation()
                 let current = await NetworkServiceClient.readRecoveryPath(executable, timeout: .seconds(2))
-                if current == path {
+                if current == path && p.isRunning {
                     result.physicalInterface = path.interface
                 } else {
                     result = NodeLatencyResult(outcome: .unmeasured, detail: "测试期间物理出口变化，请重测")

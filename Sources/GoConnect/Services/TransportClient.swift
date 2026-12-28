@@ -7,6 +7,7 @@ final class TransportClient {
     private var process: Process?
     private var input: FileHandle?
     private var stopping = false
+    private var canRenewNode = false
     private var generation = UUID()
     private var readerTask: Task<Void, Never>?
     private let runtimeOverride: URL?
@@ -42,6 +43,17 @@ final class TransportClient {
         struct Request: Encodable { let node: SubscriptionNode; let token: String; let localProxyOnly: Bool }
         let request = Request(node: node, token: token, localProxyOnly: localProxyOnly)
         try start(command: "subscription-session", message: JSONEncoder().encode(request) + Data([10]))
+        canRenewNode = !localProxyOnly
+    }
+
+    /// A single small frame on the existing private stdin lease. No new
+    /// process, listener, network-service request or change of credentials.
+    func renewNode() -> Bool {
+        guard canRenewNode, !stopping, childIsRunning, let input else { return false }
+        do {
+            try input.write(contentsOf: Data("renew-upstream\n".utf8))
+            return true
+        } catch { return false }
     }
     func startProxy(port: UInt16, token: String, password: String, rules: [DomainRule], ruleSet: RuleSetSnapshot? = nil,
                     company: LocalProxyCompanyScope? = nil) throws {
@@ -60,6 +72,7 @@ final class TransportClient {
     }
     private func start(command: String, message: Data, payload: Data? = nil) throws {
         guard process == nil else { throw CocoaError(.executableLoad) }
+        canRenewNode = false
         stopping = false; generation = UUID(); let run = generation
         let p = Process(), stdin = Pipe(), stdout = Pipe()
         p.executableURL = runtimeURL.appendingPathComponent("bin/GoConnectTransport")

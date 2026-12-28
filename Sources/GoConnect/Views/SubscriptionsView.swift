@@ -258,6 +258,8 @@ private struct SubscriptionNodesView: View {
     private var testingUnavailableReason: String? {
         if !store.localReady { return "运行组件未就绪，请在诊断页检查环境。" }
         if store.nodeLatency.isRunning { return "节点测试正在进行。" }
+        if store.nodeRecovery.pending { return "当前节点正在恢复，验证结束后可测试。" }
+        if store.checkingBackup { return "正在独立检测备用节点。" }
         if store.subscriptionWorking { return "订阅正在更新，完成后可测试节点。" }
         if store.busy { return "请结束当前连接或诊断后再测试节点。" }
         return nil
@@ -304,7 +306,7 @@ private struct SubscriptionNodesView: View {
                 Spacer(minLength: 8)
                 Toggle("按延迟排序", isOn: $sortByLatency).toggleStyle(.checkbox)
             }
-            Text("经物理网卡测试 gstatic.com 的 HTTPS 响应，每次最长 8 秒。成功率统计最近 5 次有效测试。")
+            Text("经物理网卡测试 Google，未通过时改测 Cloudflare。每站最多 8 秒，显示成功站点的延迟。成功率按最近 5 轮有效检测统计。")
                 .font(.caption).foregroundStyle(.secondary)
             if let retainedNode {
                 Label("当前节点「\(retainedNode.name)」已移除或新配置不受支持，仍沿用上次保存的配置。可在下方切换节点。", systemImage: "info.circle")

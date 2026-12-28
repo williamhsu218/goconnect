@@ -18,6 +18,8 @@ public struct NetworkPathCheck: Codable, Equatable, Sendable {
     public var result: String
     public var durationMs: Int64
     public var attempts: [NetworkProbeAttempt]?
+    public var startedAt: Int64?
+    public var finishedAt: Int64?
 
     public var summary: String {
         let count = attempts?.count ?? 0
@@ -36,6 +38,11 @@ public struct NetworkPathHealth: Codable, Equatable, Sendable {
     public var proxyHTTPS: NetworkPathCheck
     public var proxyDoH: NetworkPathCheck
     public var directHTTPS: NetworkPathCheck
+    public var sampleID: UInt64?
+    public var startedAt: Int64?
+    public var consecutiveFailures: Int?
+    public var quality: String?
+    public var recovery: String?
 
     public var warningTitle: String? {
         guard state == "degraded" else { return nil }
@@ -43,6 +50,8 @@ public struct NetworkPathHealth: Codable, Equatable, Sendable {
         case "proxy_doh": "代理 DNS 异常"
         case "proxy_https": "代理 HTTPS 异常"
         case "proxy_path": "代理线路异常"
+        case "probe_response": "检测站点响应异常"
+        case "probe_incomplete": "线路检测不完整"
         case "network": "网络探测异常"
         case "unstable": "网络波动"
         default: "线路降级"
@@ -50,12 +59,14 @@ public struct NetworkPathHealth: Codable, Equatable, Sendable {
     }
 
     public var statusDetail: String? {
-        if state == "checking" { return "检测到网络异常，正在复测。" }
+        if state == "checking" { return "首次检测未通过，正在复测。" }
         guard state == "degraded" else { return nil }
         return switch issue {
         case "proxy_doh": "代理 HTTPS 可用，代理 DoH 连续异常。"
         case "proxy_https": "代理 DoH 可用，代理 HTTPS 连续异常。"
         case "proxy_path": "原网络 HTTPS 可用，代理 HTTPS 和 DoH 连续异常。"
+        case "probe_response": "代理收到响应，但检测站点未返回预期内容。保留当前连接。"
+        case "probe_incomplete": "未能完成多站点检测，暂时无法判断线路状态。"
         case "network": "代理 HTTPS 和 DoH 连续异常，原网络可用性待确认。"
         case "unstable": "两次探测均有异常，异常路径发生了变化。"
         default: "代理探测连续失败，可在诊断中查看各路径结果。"
@@ -67,6 +78,14 @@ public struct NetworkPathHealth: Codable, Equatable, Sendable {
         if let statusDetail { return statusDetail }
         if state == "reachable", !["", "ok", "unavailable"].contains(directHTTPS.result) {
             return "代理通道可用；原网络 HTTPS 探测异常，直连规则可能受限。"
+        }
+        if state == "reachable" {
+            var notes: [String] = []
+            if recovery == "transient" { notes.append("短暂波动，复测已通过。") }
+            if recovery == "recovered" { notes.append("代理 HTTPS 和 DoH 已恢复。") }
+            if quality == "fallback" { notes.append("首选检测目标未通过，备用目标可用。") }
+            if quality == "slow" { notes.append("代理可用，响应较慢。") }
+            if !notes.isEmpty { return notes.joined() }
         }
         return nil
     }

@@ -31,6 +31,7 @@ type domainRule struct {
 }
 
 type routeRequest struct {
+	NodeProtocol       string              `json:"nodeProtocol,omitempty"` // diagnostics only, allowlisted before logging
 	BoundGateway       *boundGatewayState  `json:"boundGateway,omitempty"`
 	Company            *companyReservation `json:"company,omitempty"`
 	TransparentRouting bool                `json:"transparentRouting,omitempty"`

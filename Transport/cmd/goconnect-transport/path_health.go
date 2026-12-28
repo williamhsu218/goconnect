@@ -22,32 +22,80 @@ import (
 type pathCheck struct {
 	Result     string              `json:"result"`
 	DurationMS int64               `json:"durationMs"`
+	StartedAt  int64               `json:"startedAt,omitempty"`
+	FinishedAt int64               `json:"finishedAt,omitempty"`
 	Attempts   []diagnosticDetails `json:"attempts,omitempty"`
 }
 
 type pathHealth struct {
-	State       string    `json:"state"`
-	Issue       string    `json:"issue,omitempty"`
-	SampledAt   int64     `json:"sampledAt"`
-	ProxyHTTPS  pathCheck `json:"proxyHTTPS"`
-	ProxyDoH    pathCheck `json:"proxyDoH"`
-	DirectHTTPS pathCheck `json:"directHTTPS"`
+	State               string    `json:"state"`
+	Issue               string    `json:"issue,omitempty"`
+	Quality             string    `json:"quality,omitempty"`
+	Recovery            string    `json:"recovery,omitempty"`
+	ConsecutiveFailures int       `json:"consecutiveFailures,omitempty"`
+	SampleID            uint64    `json:"sampleID,omitempty"`
+	StartedAt           int64     `json:"startedAt,omitempty"`
+	SampledAt           int64     `json:"sampledAt"`
+	ProxyHTTPS          pathCheck `json:"proxyHTTPS"`
+	ProxyDoH            pathCheck `json:"proxyDoH"`
+	DirectHTTPS         pathCheck `json:"directHTTPS"`
 }
 
 const (
 	pathHealthInterval        = 45 * time.Second
 	pathHealthRecheck         = 3 * time.Second
 	pathHealthDegradedRecheck = 15 * time.Second
+	// Informational only. Neither latency nor a successful fallback may
+	// trigger a warning, failover or adapter renewal.
+	pathHealthSlow = 2 * time.Second
 )
 
-type pathHealthTracker struct{ previousIssue string }
+type pathHealthTracker struct {
+	previousIssue   string
+	consecutive     int
+	unhealthyRounds int
+	sampleID        uint64
+	lastCompletedAt int64
+}
 
 func (s *pathHealthTracker) observe(sample pathHealth) pathHealth {
+	// A suspended Mac can resume with a fresh timestamp but pre-sleep
+	// failure history. Never combine those rounds into a confirmed outage.
+	if s.lastCompletedAt > 0 && sample.StartedAt > 0 {
+		gap := sample.StartedAt - s.lastCompletedAt
+		if gap < 0 || gap > (2*pathHealthInterval).Milliseconds() {
+			s.previousIssue, s.consecutive, s.unhealthyRounds = "", 0, 0
+		}
+	}
+	s.lastCompletedAt = sample.SampledAt
+	sample.Quality, sample.Recovery = "", ""
 	issue := pathHealthIssue(sample)
+	s.sampleID++
+	sample.SampleID = s.sampleID
 	sample.Issue = issue
+	if issue == "" || issue != s.previousIssue {
+		s.consecutive = 0
+	}
+	if issue != "" {
+		s.consecutive++
+		s.unhealthyRounds++
+	}
+	sample.ConsecutiveFailures = s.consecutive
 	switch {
 	case issue == "":
 		sample.State = "reachable"
+		switch {
+		case len(sample.ProxyHTTPS.Attempts) > 1 || len(sample.ProxyDoH.Attempts) > 1:
+			sample.Quality = "fallback"
+		case max(sample.ProxyHTTPS.DurationMS, sample.ProxyDoH.DurationMS) >= pathHealthSlow.Milliseconds():
+			sample.Quality = "slow"
+		}
+		if s.unhealthyRounds == 1 {
+			sample.Recovery = "transient"
+		} else if s.unhealthyRounds > 1 {
+			sample.Recovery = "recovered"
+		}
+		s.unhealthyRounds = 0
 	case s.previousIssue == "":
 		sample.State = "checking"
 	default:
@@ -72,6 +120,23 @@ func pathHealthIssue(sample pathHealth) string {
 	case dohOK:
 		return "proxy_https"
 	case direct == "ok":
+		// An authenticated response (including a malformed DoH answer)
+		// demonstrates reachability. Do not reset a working adapter on it.
+		for _, leg := range []pathCheck{sample.ProxyHTTPS, sample.ProxyDoH} {
+			if leg.Result == "http_status" || leg.Result == "dns_response" {
+				return "probe_response"
+			}
+			providers := map[string]bool{}
+			for _, a := range leg.Attempts {
+				if a.HTTPStatus != 0 {
+					return "probe_response"
+				}
+				providers[a.ProbeTarget] = true
+			}
+			if leg.Result == "unavailable" || leg.Result == "request" || (len(leg.Attempts) > 0 && len(providers) < 2) {
+				return "probe_incomplete"
+			}
+		}
 		return "proxy_path"
 	default:
 		return "network"
@@ -79,6 +144,32 @@ func pathHealthIssue(sample pathHealth) string {
 }
 
 type contextDial func(context.Context, string, string) (net.Conn, error)
+
+// Log times describe enqueue order. Capture actual I/O boundaries on each
+// goroutine and group events by (worker PID, sampleID), even on retries.
+func (sample pathHealth) trace(protocol string, record func(string, int64, diagnosticDetails)) {
+	reason := sample.Issue
+	if reason == "" {
+		reason = sample.State
+	}
+	record("path_health.state", 0, diagnosticDetails{
+		Stage: "path_health", Reason: reason, State: sample.State, Issue: sample.Issue,
+		Quality: sample.Quality, Recovery: sample.Recovery, ConsecutiveFailures: sample.ConsecutiveFailures,
+		NodeProtocol: protocol, SampleID: sample.SampleID, StartedAt: sample.StartedAt, FinishedAt: sample.SampledAt,
+	})
+	for _, leg := range []struct {
+		name  string
+		check pathCheck
+	}{{"proxy_https", sample.ProxyHTTPS}, {"proxy_doh", sample.ProxyDoH}, {"direct_https", sample.DirectHTTPS}} {
+		c := leg.check
+		record("path_health."+leg.name, 0, diagnosticDetails{Stage: "path_health", Reason: c.Result,
+			SampleID: sample.SampleID, StartedAt: c.StartedAt, FinishedAt: c.FinishedAt, DurationMS: c.DurationMS})
+		for i, a := range c.Attempts {
+			a.SampleID = sample.SampleID
+			record("path_health."+leg.name+"_attempt", int64(i+1), a)
+		}
+	}
+}
 
 type pathProbeEndpoint struct {
 	url, provider         string
@@ -207,7 +298,9 @@ func (s *probeTrace) hooks() *httptrace.ClientTrace {
 }
 
 func (s *probeTrace) finish(attempt *diagnosticDetails) {
-	total := time.Since(s.started)
+	finished := time.Now()
+	total := finished.Sub(s.started)
+	attempt.StartedAt, attempt.FinishedAt = s.started.UnixMilli(), finished.UnixMilli()
 	attempt.DurationMS = total.Milliseconds()
 	duration := func(d time.Duration) *int64 {
 		ms := d.Milliseconds()
@@ -305,10 +398,10 @@ func checkProbeEndpoint(ctx context.Context, client *http.Client, endpoint pathP
 }
 
 func checkPath(ctx context.Context, dial contextDial, endpoints []pathProbeEndpoint, dns bool) pathCheck {
-	if dial == nil {
-		return pathCheck{Result: "unavailable"}
-	}
 	started := time.Now()
+	if dial == nil {
+		return pathCheck{Result: "unavailable", StartedAt: started.UnixMilli(), FinishedAt: time.Now().UnixMilli()}
+	}
 	client := newPathProbeClient(dial)
 	defer client.CloseIdleConnections()
 	result := pathCheck{Result: "unavailable"}
@@ -323,11 +416,14 @@ func checkPath(ctx context.Context, dial contextDial, endpoints []pathProbeEndpo
 			break
 		}
 	}
-	result.DurationMS = time.Since(started).Milliseconds()
+	finished := time.Now()
+	result.StartedAt, result.FinishedAt = started.UnixMilli(), finished.UnixMilli()
+	result.DurationMS = finished.Sub(started).Milliseconds()
 	return result
 }
 
 func runPathHealthSample(ctx context.Context, viaProxy, viaDirect contextDial, proxyEndpoints, directEndpoints []pathProbeEndpoint) pathHealth {
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	proxyHTTPS, proxyDoH, directHTTPS := make(chan pathCheck, 1), make(chan pathCheck, 1), make(chan pathCheck, 1)
@@ -335,6 +431,7 @@ func runPathHealthSample(ctx context.Context, viaProxy, viaDirect contextDial, p
 	go func() { proxyDoH <- checkPath(ctx, viaProxy, proxyEndpoints, true) }()
 	go func() { directHTTPS <- checkPath(ctx, viaDirect, directEndpoints, false) }()
 	result := pathHealth{ProxyHTTPS: <-proxyHTTPS, ProxyDoH: <-proxyDoH, DirectHTTPS: <-directHTTPS}
+	result.StartedAt = started.UnixMilli()
 	result.SampledAt = time.Now().UnixMilli()
 	return result
 }

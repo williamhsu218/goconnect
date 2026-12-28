@@ -13,6 +13,7 @@ public struct BoundGateway: Codable, Sendable, Equatable {
 public struct RouteSession: Codable {
     public static let maximumBytes = 65_536
     public var boundGateway: BoundGateway?
+    public var nodeProtocol: String?
     public var company: CompanyReservation?
     public var transparentRouting = true
     public var remoteNetworks: [String] = []

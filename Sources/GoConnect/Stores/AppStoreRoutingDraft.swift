@@ -28,7 +28,7 @@ extension AppStore {
     var canBeginRoutingDraft: Bool {
         phase == "connected" && !testOnly && !localProxyOnly && !networkRecoveryActive && !recoveryRequired &&
         !networkService.working && !updateOperationBlocked && !passwordRequested && !subscriptionWorking &&
-        !nodeLatency.isRunning && !checkingBackup && profileDraft == nil && !companyDraftOpen &&
+        !nodeLatency.isRunning && !checkingBackup && !nodeRecovery.pending && profileDraft == nil && !companyDraftOpen &&
         configurationReadable && !protectsCompanyProfile(configuration.activeProfileID)
     }
 

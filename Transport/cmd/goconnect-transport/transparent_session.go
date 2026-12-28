@@ -330,20 +330,7 @@ func (connection *transparentConnection) run(ctx context.Context) (result error)
 				continue
 			}
 			c.snapshot.PathHealth = &sample
-			stateReason := sample.Issue
-			if stateReason == "" {
-				stateReason = sample.State
-			}
-			traceDetails("path_health.state", 0, diagnosticDetails{Stage: "path_health", Reason: stateReason})
-			for _, leg := range []struct {
-				name  string
-				check pathCheck
-			}{{"proxy_https", sample.ProxyHTTPS}, {"proxy_doh", sample.ProxyDoH}, {"direct_https", sample.DirectHTTPS}} {
-				traceDetails("path_health."+leg.name, 0, diagnosticDetails{Stage: "path_health", Reason: leg.check.Result, DurationMS: leg.check.DurationMS})
-				for index, attempt := range leg.check.Attempts {
-					traceDetails("path_health."+leg.name+"_attempt", int64(index+1), attempt)
-				}
-			}
+			sample.trace(r.NodeProtocol, traceDetails)
 			c.write("ready")
 		case <-ticks:
 			if companyGate != nil {

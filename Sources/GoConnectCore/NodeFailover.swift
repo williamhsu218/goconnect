@@ -28,8 +28,10 @@ public struct NodeFailoverMonitor: Sendable {
         guard let sample, sample.state == "degraded", sample.issue == "proxy_path",
               sample.directHTTPS.result == "ok", sample.sampledAt > 0, sample.sampledAt <= now,
               now - sample.sampledAt <= 35_000 else { return false }
-        let failures: Set<String> = ["connect", "tls", "response", "http_status", "dns_response", "timeout", "request"]
-        return failures.contains(sample.proxyHTTPS.result) && failures.contains(sample.proxyDoH.result)
+        let failures: Set<String> = ["connect", "tls", "response", "timeout"]
+        return [sample.proxyHTTPS, sample.proxyDoH].allSatisfy { leg in
+            failures.contains(leg.result) && !(leg.attempts ?? []).contains { ($0.httpStatus ?? 0) > 0 }
+        }
     }
 
     public mutating func beginCheck(_ sample: NetworkPathHealth?, now: Int64) -> Bool {

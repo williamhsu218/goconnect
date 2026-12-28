@@ -244,3 +244,108 @@ func TestPathHealthRecordsEachAttemptAndOnlyReachedStages(t *testing.T) {
 		t.Fatalf("unexpected TLS timeout timing: %+v", second)
 	}
 }
+
+func TestPathHealthQualityAndRecoveryAcrossDifferentIssues(t *testing.T) {
+	var tracker pathHealthTracker
+	ok := pathHealth{ProxyHTTPS: pathCheck{Result: "ok", DurationMS: 2000}, ProxyDoH: pathCheck{Result: "ok"}, DirectHTTPS: pathCheck{Result: "ok"}}
+	if s := tracker.observe(ok); s.Quality != "slow" || s.State != "reachable" || s.SampleID != 1 {
+		t.Fatal(s)
+	}
+	failed := ok
+	failed.ProxyHTTPS.Result = "tls"
+	if s := tracker.observe(failed); s.Issue != "proxy_https" || s.State != "checking" || s.ConsecutiveFailures != 1 {
+		t.Fatal(s)
+	}
+	fallback := ok
+	fallback.ProxyHTTPS.Attempts = []diagnosticDetails{{ProbeTarget: "cloudflare", Reason: "tls"}, {ProbeTarget: "google", Reason: "ok"}}
+	if s := tracker.observe(fallback); s.State != "reachable" || s.Quality != "fallback" || s.Recovery != "transient" || s.ConsecutiveFailures != 0 {
+		t.Fatal(s)
+	}
+	tracker.observe(failed)
+	failed.ProxyDoH.Result = "response"
+	if s := tracker.observe(failed); s.Issue != "unstable" || s.ConsecutiveFailures != 1 {
+		t.Fatal(s)
+	}
+	for i := 2; i <= 3; i++ {
+		if s := tracker.observe(failed); s.Issue != "proxy_path" || s.ConsecutiveFailures != i || s.State != "degraded" {
+			t.Fatal(s)
+		}
+	}
+	if s := tracker.observe(ok); s.Recovery != "recovered" || s.State != "reachable" || s.ConsecutiveFailures != 0 {
+		t.Fatal(s)
+	}
+	if s := tracker.observe(ok); s.Recovery != "" {
+		t.Fatal("stale recovery")
+	}
+}
+
+func TestPathHealthProviderErrorsAreNotTunnelOutages(t *testing.T) {
+	a := diagnosticDetails{ProbeTarget: "cloudflare", Reason: "tls"}
+	b := diagnosticDetails{ProbeTarget: "google", Reason: "tls"}
+	bad := pathCheck{Result: "tls", Attempts: []diagnosticDetails{a, b}}
+	s := pathHealth{ProxyHTTPS: bad, ProxyDoH: bad, DirectHTTPS: pathCheck{Result: "ok"}}
+	if issue := pathHealthIssue(s); issue != "proxy_path" {
+		t.Fatal(issue)
+	}
+	s.ProxyDoH.Attempts = []diagnosticDetails{a, a}
+	if issue := pathHealthIssue(s); issue != "probe_incomplete" {
+		t.Fatal(issue)
+	}
+	a.HTTPStatus = http.StatusTooManyRequests
+	s.ProxyDoH.Attempts = []diagnosticDetails{a, b}
+	if issue := pathHealthIssue(s); issue != "probe_response" {
+		t.Fatal(issue)
+	}
+	s.DirectHTTPS.Result = "tls"
+	if issue := pathHealthIssue(s); issue != "network" {
+		t.Fatal(issue)
+	}
+}
+
+func TestPathHealthLongSleepAndClockRollbackResetConfirmation(t *testing.T) {
+	for _, gap := range []int64{-500, 91_000} {
+		var tracker pathHealthTracker
+		s := pathHealth{ProxyHTTPS: pathCheck{Result: "tls"}, ProxyDoH: pathCheck{Result: "response"},
+			DirectHTTPS: pathCheck{Result: "ok"}, StartedAt: 10_000, SampledAt: 11_000}
+		tracker.observe(s)
+		s.StartedAt, s.SampledAt = 14_000, 15_000
+		tracker.observe(s)
+		s.StartedAt, s.SampledAt = 15_000+gap, 16_000+gap
+		got := tracker.observe(s)
+		if got.State != "checking" || got.ConsecutiveFailures != 1 || got.SampleID != 3 {
+			t.Fatalf("stale pre-suspend history: %+v", got)
+		}
+	}
+}
+
+func TestPathHealthTraceCapturesIOInsteadOfSerializationTime(t *testing.T) {
+	dial := func(d time.Duration) contextDial {
+		return func(_ context.Context, _, _ string) (net.Conn, error) {
+			time.Sleep(d)
+			return nil, errors.New("fixture")
+		}
+	}
+	var tracker pathHealthTracker
+	s := tracker.observe(runPathHealthSample(context.Background(), dial(110*time.Millisecond), dial(time.Millisecond), probeIPv4, probeIPv4[:1]))
+	if s.DirectHTTPS.FinishedAt >= s.ProxyHTTPS.FinishedAt || s.DirectHTTPS.FinishedAt >= s.ProxyDoH.FinishedAt {
+		t.Fatal("direct completion time lost")
+	}
+	count := 0
+	s.trace("hysteria2", func(name string, index int64, d diagnosticDetails) {
+		d = sanitizeDiagnosticDetails(d)
+		count++
+		if d.SampleID != 1 || d.StartedAt < s.StartedAt || d.FinishedAt < d.StartedAt || d.FinishedAt > s.SampledAt {
+			t.Errorf("bad timing %s %+v", name, d)
+		}
+		if name == "path_health.state" && (d.NodeProtocol != "hysteria2" || d.Issue != "network" || d.State != "checking" || d.ConsecutiveFailures != 1) {
+			t.Error("missing summary fields")
+		}
+	})
+	if count != 9 {
+		t.Fatalf("wanted one summary, three legs and five attempts, got %d", count)
+	}
+	d := sanitizeDiagnosticDetails(diagnosticDetails{State: "secret", Issue: "secret", Quality: "secret", Recovery: "secret", NodeProtocol: "secret"})
+	if d.State != "unknown" || d.Issue != "unknown" || d.Quality != "unknown" || d.Recovery != "unknown" || d.NodeProtocol != "unknown" {
+		t.Fatal("untrusted metadata entered trace")
+	}
+}

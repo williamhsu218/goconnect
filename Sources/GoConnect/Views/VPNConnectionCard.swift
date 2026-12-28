@@ -53,7 +53,7 @@ struct VPNConnectionCard: View {
 
     private var stateExplanation: String? {
         switch state {
-        case .connected: store.pathHealth?.statusDetail
+        case .connected: store.nodeRenewalMessage ?? store.pathHealth?.statusDetail
         case .off: nil
         default: store.connectionControlSubtitle
         }

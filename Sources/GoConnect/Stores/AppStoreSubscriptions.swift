@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 extension AppStore {
     var canTestNodes: Bool {
-        !updateOperationBlocked && localReady && !nodeLatency.isRunning && !subscriptionWorking && !checkingBackup && !switchInProgress &&
+        !updateOperationBlocked && localReady && !nodeLatency.isRunning && !subscriptionWorking && !checkingBackup && !nodeRecovery.pending && !switchInProgress &&
         (!busy || (phase == "connected" && !usesCompanyRoutes))
     }
     func testNodes(_ nodes: [SubscriptionNode], in subscription: Subscription) {

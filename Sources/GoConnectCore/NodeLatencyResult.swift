@@ -44,7 +44,14 @@ public struct NodeLatencyResult: Codable, Equatable, Sendable {
         let parts = output.split(whereSeparator: \.isWhitespace)
         guard curlExitCode == 0, parts.count == 2, parts[0] == "204",
               let seconds = Double(parts[1]), seconds.isFinite, seconds >= 0, seconds <= 60 else {
-            return Self(outcome: .unavailable, checkedAt: checkedAt, detail: curlExitCode == 35 || curlExitCode == 60 ? "HTTPS 握手或证书校验失败" : curlExitCode == 0 ? "测试站点未返回预期响应" : "节点连接失败")
+            let detail = switch curlExitCode {
+            case 0: "检测站点未返回 204"
+            case 35, 60: "HTTPS 握手或证书校验失败"
+            case 7: "本机测试代理连接失败"
+            case 97: "代理协商或目标连接失败"
+            default: "未收到有效 HTTPS 响应"
+            }
+            return Self(outcome: .unavailable, checkedAt: checkedAt, detail: detail)
         }
         return Self(outcome: .success, milliseconds: max(1, Int((seconds * 1000).rounded())), checkedAt: checkedAt)
     }

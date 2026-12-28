@@ -45,6 +45,8 @@ final class AppStore {
     var checkingBackup = false
     @ObservationIgnored var backupTask: Task<Void, Never>?
     @ObservationIgnored var failoverMonitor = NodeFailoverMonitor()
+    private(set) var nodeRecovery = NodeRecoveryMonitor()
+    @ObservationIgnored private var renewalTimeout: Task<Void, Never>?
     @ObservationIgnored var lastBackupCheckID: UUID?
     var showingBackupSettings = false
     var subscriptions: [Subscription] = []
@@ -180,16 +182,20 @@ final class AppStore {
         route.onSnapshot = { [weak self] snapshot in
             guard let self else { return }
             self.routeSnapshot = snapshot
-            if snapshot.state == "ready", ["authorizing", "connected", "reconnecting"].contains(self.phase), self.pathHealth != snapshot.pathHealth {
-                self.pathHealth = snapshot.pathHealth
-                self.considerBackup()
-            }
             if let state = snapshot.company {
                 if snapshot.state == "ready", let mode = state.accessMode,
                    self.companyReservation?.accessMode != mode {
                     self.companyReservation?.accessMode = mode
                 }
                 self.company?.routeState(state)
+            }
+            if snapshot.state == "ready", ["authorizing", "connected", "reconnecting"].contains(self.phase), self.pathHealth != snapshot.pathHealth {
+                self.pathHealth = snapshot.pathHealth
+                if let verified = self.nodeRecovery.observe(snapshot.pathHealth, now: Self.nowMilliseconds) {
+                    self.finishRenewal(verified ? .nodeRenewalVerified : .nodeRenewalFailed)
+                }
+                self.considerBackup()
+                self.considerNodeRenewal()
             }
             self.advanceCompanyAccess()
         }
@@ -340,7 +346,7 @@ final class AppStore {
     var statusSubtitle: String {
         if let lineSwitch { return lineSwitch.detail }
         if networkRecoveryActive { return "正在等待原网络稳定并重新连接。你可以随时停止恢复。" }
-        if phase == "connected", let detail = pathHealth?.statusDetail { return detail }
+        if phase == "connected", let detail = nodeRenewalMessage ?? pathHealth?.statusDetail { return detail }
         return switch phase {
         case "connected": accessExplanation
         case "reconnecting": "隧道暂时不可用，正在自动恢复；分流规则保持，可随时关闭连接。"
@@ -603,6 +609,7 @@ final class AppStore {
             let startingLine = startingConfiguration.activeConnection
             let startingCompany = companyConfiguration
             if !restoringNetwork { failoverMonitor = NodeFailoverMonitor() }
+            nodeRecovery = NodeRecoveryMonitor()
             sessionSubscriptionNode = node
             startingRules = rules
             proxyScope = scope
@@ -690,6 +697,7 @@ final class AppStore {
     }
     private func stopAll() {
         cancelBackupCheck()
+        if nodeRecovery.pending { finishRenewal(.nodeRenewalCancelled) }
         guard !isStopping else { finishStopping(); return }
         company?.primaryStopping()
         sessionCompanyProfileID = nil
@@ -884,8 +892,46 @@ final class AppStore {
         }
     }
 
+    var nodeRenewalMessage: String? {
+        switch nodeRecovery.phase {
+        case .idle: nil
+        case .reloading: "正在重建当前节点的上游连接，系统分流保持启用。"
+        case .verifying: "节点已重载，正在复测代理 HTTPS 和 DoH。"
+        }
+    }
+
+    // Give an explicitly configured backup first choice. When no usable
+    // backup exists, only renew the active adapter, never the route session.
+    func considerNodeRenewal() {
+        var candidate = nodeRecovery
+        guard canMaintainNode, !checkingBackup, transport.childIsRunning,
+              candidate.begin(pathHealth, now: Self.nowMilliseconds),
+              catalogMatchesDisk, (try? file.load()) == configuration else { return }
+        nodeRecovery = candidate
+        diagnostics.record(.nodeRenewalStarted, value: nodeRecovery.attempts)
+        guard transport.renewNode() else { finishRenewal(.nodeRenewalFailed); return }
+        let generation = connectionGeneration
+        renewalTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(50)) } catch { return }
+            guard let self, generation == self.connectionGeneration, self.nodeRecovery.pending else { return }
+            self.finishRenewal(.nodeRenewalExpired)
+        }
+    }
+
+    private func finishRenewal(_ result: FaultEvent) {
+        renewalTimeout?.cancel()
+        renewalTimeout = nil
+        nodeRecovery.cancel()
+        diagnostics.record(result, value: nodeRecovery.attempts)
+    }
+
     func handle(_ event: TransportEvent) {
         switch event.event {
+        case "upstream_reloaded":
+            guard nodeRecovery.phase == .reloading, phase == "connected" else { return }
+            guard event.passed == true else { finishRenewal(.nodeRenewalFailed); return }
+            nodeRecovery.acknowledged(now: Self.nowMilliseconds)
+            diagnostics.record(.nodeRenewalAcknowledged, value: nodeRecovery.attempts)
         case "diagnostic":
             if let code = event.code, let reason = DisconnectReason(diagnosticCode: code) { disconnectReason = disconnectReason.merging(reason) }
         case "reconnecting":
@@ -940,7 +986,8 @@ final class AppStore {
                         remoteNetworks: active.activeConnection.usesCompanyRoutes ? active.activeConnection.remoteNetworks : [],
                         company: companyReservation, directApps: active.excludedApplications,
                         boundGateway: active.activeConnection.subscription == nil ? nil : event.boundGateway,
-                        directAppDNS: active.activeConnection.usesDirectAppDNS, ruleSet: startingRules)
+                        directAppDNS: active.activeConnection.usesDirectAppDNS, ruleSet: startingRules,
+                        nodeProtocol: sessionSubscriptionNode?.type ?? "anyconnect")
                 }
                 catch { show(error.localizedDescription, error: true); stopFailed = true; stopAll() }
             }
@@ -1035,6 +1082,7 @@ final class AppStore {
             routeReported = true
             phase = transportRecovering ? "reconnecting" : "connected"
             considerBackup()
+            considerNodeRenewal()
             if !networkRecoveryActive { show(configuration.routingMode.title + "已启用，应用无需配置代理。") }
         } else if ["failed", "serviceFailed"].contains(state) {
             if confirmed, beginNetworkRecovery() { return }
@@ -1168,7 +1216,15 @@ final class AppStore {
             let legend = "\n断线日志说明：connection.disconnect_requested=主动断开；connection.unexpected_disconnect=意外断开（value: 0原因未知/1服务器断开/2空闲超时/3会话到期/4会话凭据被拒/5DPD超时/6TLS读取/7TLS写入/8TLS连接/9重连失败）；connection.disconnect_source: 1隧道/2本机分流/3代理入口；connection.duration_seconds=连接持续秒数。openconnect.exit_code 与 openconnect.exit_signal 为实际 VPN 进程退出信息，transport.exited 为包装组件退出码。openconnect.reconnecting/reconnected/recovery_expired 分别表示正在恢复、恢复成功、超过 75 秒总恢复上限；reconnect_failed 是恢复失败线索，不单独等于已退出。network.*、system.sleep/wake 可用于时间关联，不单独证明根因。\n"
             let serviceLegend = "\n分流日志说明：session.exit_first=清理前的首次退出原因；session.exit_final=相同原因及清理结果，value 为会话毫秒数；details.stage/reason/check 标明阶段、退出原因与具体检查结果。system.command_timeout/failed/slow/late_result 记录系统命令超时、失败、慢执行和超时后返回；以 PID 与 operationID 关联，durationMs/timeoutMs 为毫秒。transparent.route_cleanup_failed 区分读表、删除和复核失败，routeIndex 对应会话路由清单序号；worker.exited 的 details 包含退出码与信号。transparent.health_deferred/health_recovered 表示只读健康查询进入有界容错窗口/完整检查恢复；route_missing 是首次退出原因，route_add_incomplete 是路由清理失败原因，不是独立事件名。worker.exit.json 保留最近退出摘要，请核对 PID 和时间；服务旧版可能没有这些字段。\n"
             let bridgeLegend = "\n桥接日志说明：bridge.jsonl/.1 的 bridge.trace 只记录固定阶段及数值；transaction 为显式标记探针的匿名事务号，flow 为目标连接编号，details.pid 为桥接 PID（外层 pid 为 App），timeMicros 为 UTC 微秒。socks_receive → udp_write_start/udp_write → pipe_write_start/pipe_write → pipe_read → stack_deliver → udp_read → socks_send 是关联环节，并非并发日志的严格写入顺序；udp_dial 标记拨号失败，udp_queue 标记队列拒绝或待发报文丢弃（0.11.14 起）。outcome/errno 为固定结果及错误号，bytes 为该阶段字节数，packetKind 为 STUN 类型。先检查同一桥接 PID 内的 sequence 连续性、dropped 与 appDropped；导出每个文件仅保留末尾 128 KiB，缺少记录不等于丢包。pipe_write 成功只证明交给本地通道，不证明远端收到。\n"
-            let output = report + legend + serviceLegend + bridgeLegend + "\n\n持久故障日志（UTC；仅固定代码、类别与数值）\n" + appLogs + "\n\n网络服务日志\n" + serviceLogs
+            let pathLegend = """
+
+            线路探测按 worker PID 和 sampleID 归组。time 为写日志时间，startedAt 和 finishedAt 才是实际起止时间（UTC 毫秒）。
+            state 表示可用、复测中或连续异常。issue 为原因，consecutiveFailures 为相同原因连续出现的轮数。
+            quality 中 slow 表示代理响应达到 2 秒，fallback 表示备用检测目标通过。recovery 中 transient 表示复测恢复，recovered 表示连续异常后恢复。
+            nodeProtocol 为节点协议。connection.node_renewal_* 记录上游重建过程，value 为本次会话尝试序号。acknowledged 只表示核心已重载，verified 表示后续 HTTPS 和 DoH 均通过。
+
+            """
+            let output = report + legend + serviceLegend + pathLegend + bridgeLegend + "\n\n持久故障日志（UTC；仅固定代码、类别与数值）\n" + appLogs + "\n\n网络服务日志\n" + serviceLogs
             do {
                 try await Task.detached {
                     try output.write(to: url, atomically: true, encoding: .utf8)

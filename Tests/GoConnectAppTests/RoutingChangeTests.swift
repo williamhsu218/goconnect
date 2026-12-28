@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 import GoConnectCore
 @testable import GoConnect
@@ -68,7 +69,16 @@ final class RoutingChangeTests: XCTestCase {
                 exit 0
             fi
             echo '{"event":"ready","port":12345,"gateway":"192.0.2.1","addresses":[]}'
-            cat >/dev/null
+            while IFS= read -r command; do
+                if test "$command" = renew-upstream; then
+                    printf R >> "$root/renewals"
+                    if test -e "$root/reject-renewal"; then
+                        echo '{"event":"upstream_reloaded","passed":false}'
+                    else
+                        echo '{"event":"upstream_reloaded","passed":true}'
+                    fi
+                fi
+            done
             ;;
         service-route)
             dir=$(dirname "$2")
@@ -132,6 +142,85 @@ final class RoutingChangeTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertTrue(predicate(), "The isolated switch did not reach its expected state")
+    }
+
+    private func outage(_ id: UInt64) throws -> RouteSnapshot {
+        var value = try snapshot("degraded", issue: "proxy_path")
+        value.pathHealth?.startedAt = AppStore.nowMilliseconds - 1_000
+        value.pathHealth?.sampleID = id
+        value.pathHealth?.consecutiveFailures = Int(id)
+        return value
+    }
+
+    private func renderIfRequested(_ view: some View, name: String) throws {
+        guard let folder = ProcessInfo.processInfo.environment["GOCONNECT_TEST_RENDER_DIR"] else { return }
+        let host = NSHostingView(rootView: view.frame(width: 900, height: 680).background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 680),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try data.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+    }
+
+    func testNodeRenewalKeepsLeaseAndWaitsForFreshVerification() async throws {
+        let f = try fixture(), store = f.store
+        store.phase = "connecting"
+        try f.transport.start(node: primary, token: "fixture")
+        try await wait { store.phase == "connected" && f.route.isRunning }
+        let data = try Data(contentsOf: f.root.appendingPathComponent("last-session"))
+        let session = try JSONDecoder().decode(RouteSession.self, from: data)
+        XCTAssertEqual(session.nodeProtocol, primary.type)
+        let lease = URL(fileURLWithPath: session.controlDirectory).appendingPathComponent("lease")
+        let original = try Data(contentsOf: lease)
+        f.route.onSnapshot?(try outage(2))
+        XCTAssertFalse(store.nodeRecovery.pending)
+        store.beginRoutingDraft()
+        f.route.onSnapshot?(try outage(3))
+        XCTAssertFalse(store.nodeRecovery.pending)
+        store.routingDraft = nil
+        f.route.onSnapshot?(try outage(4))
+        try await wait { if case .verifying = store.nodeRecovery.phase { return true }; return false }
+        XCTAssertFalse(store.canConfigureBackup || store.canTestNodes)
+        try renderIfRequested(DiagnosticsView(store: store), name: "node-renewal")
+        var healthy = try snapshot()
+        healthy.pathHealth?.sampleID = 5
+        healthy.pathHealth?.startedAt = AppStore.nowMilliseconds - 30_000
+        f.route.onSnapshot?(healthy)
+        XCTAssertTrue(store.nodeRecovery.pending)
+        try await Task.sleep(for: .milliseconds(10))
+        healthy = try snapshot()
+        healthy.pathHealth?.sampleID = 6
+        healthy.pathHealth?.startedAt = AppStore.nowMilliseconds - 1
+        f.route.onSnapshot?(healthy)
+        XCTAssertFalse(store.nodeRecovery.pending)
+        XCTAssertTrue(f.transport.isRunning && f.route.isRunning)
+        XCTAssertEqual(try Data(contentsOf: lease), original)
+        XCTAssertEqual(try String(contentsOf: f.root.appendingPathComponent("renewals"), encoding: .utf8), "R")
+        XCTAssertEqual(f.starts(), "A")
+        XCTAssertEqual(store.phase, "connected")
+        try renderIfRequested(SubscriptionsView(store: store), name: "node-latency")
+    }
+
+    func testFailedBackupCanRenewPrimaryButCannotLoopOrRevokeLease() async throws {
+        let f = try fixture(probe: { _ in .init(outcome: .timeout) }), store = f.store
+        try store.setBackup(backup, for: store.configuration.activeProfileID)
+        try f.enable("reject-renewal")
+        store.phase = "connecting"
+        try f.transport.start(node: primary, token: "fixture")
+        try await wait { store.phase == "connected" && f.route.isRunning }
+        f.route.onSnapshot?(try outage(3))
+        XCTAssertTrue(store.checkingBackup)
+        XCTAssertFalse(store.nodeRecovery.pending)
+        try await wait { store.nodeRecovery.attempts == 1 && !store.nodeRecovery.pending }
+        f.route.onSnapshot?(try outage(4))
+        XCTAssertEqual(store.nodeRecovery.attempts, 1)
+        XCTAssertFalse(store.switchInProgress)
+        XCTAssertTrue(f.transport.isRunning && f.route.isRunning)
+        XCTAssertEqual(f.starts(), "A")
     }
 
     func testDraftOnlyChangesTheEditorAndCanBeDiscardedOrSavedOffline() throws {

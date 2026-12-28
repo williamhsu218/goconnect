@@ -30,7 +30,7 @@ extension AppStore {
 
     var canConfigureBackup: Bool {
         !localProxyOnly && configurationReadable && subscriptionsReadable && !subscriptionWorking && !updateOperationBlocked &&
-        !nodeLatency.isRunning && !checkingBackup && !networkRecoveryActive && !recoveryRequired &&
+        !nodeLatency.isRunning && !checkingBackup && !nodeRecovery.pending && !networkRecoveryActive && !recoveryRequired &&
         !companyDraftOpen && profileDraft == nil && routingDraft == nil && !networkService.working &&
         (!busy || (phase == "connected" && !testOnly)) &&
         configuration.activeConnection.subscription != nil
@@ -68,14 +68,17 @@ extension AppStore {
         companyLocalApproval.isEmpty && companyReservation?.localApprovals?.isEmpty != false
     }
 
-    private var canCheckBackup: Bool {
+    var canMaintainNode: Bool {
         !localProxyOnly && phase == "connected" && routeSnapshot?.state == "ready" && !testOnly &&
+        !switchInProgress && !nodeRecovery.pending &&
         !Product.isIsolatedTestApp && !ruleSetEditorOpen && !ruleSetWorking && !showingBackupSettings && !updateOperationBlocked &&
         !networkRecoveryActive && !recoveryRequired && !networkService.working && !passwordRequested &&
         !nodeLatency.isRunning && !subscriptionWorking && !companyDraftOpen && profileDraft == nil &&
-        routingDraft == nil && safeToRestartLine && !usingBackup && configurationReadable && subscriptionsReadable &&
-        sessionSubscriptionNode != nil && sessionSubscriptionNode == selectedSubscriptionNode
+        routingDraft == nil && safeToRestartLine && configurationReadable && subscriptionsReadable &&
+        sessionSubscriptionNode != nil && sessionSubscriptionNode == (usingBackup ? designatedBackup : selectedSubscriptionNode)
     }
+
+    private var canCheckBackup: Bool { !usingBackup && canMaintainNode }
 
     func considerBackup() {
         guard !checkingBackup, canCheckBackup, let backup = designatedBackup,
@@ -96,6 +99,7 @@ extension AppStore {
                   NodeFailoverMonitor.isConfirmedFailure(self.pathHealth, now: Self.nowMilliseconds) else { return }
             guard result.outcome == .success, result.independentMilliseconds != nil else {
                 self.show("备用节点未通过独立检测，保留当前连接。", error: true)
+                self.considerNodeRenewal()
                 return
             }
             do { try self.beginLineSwitch(to: original, node: backup, automatic: true) }

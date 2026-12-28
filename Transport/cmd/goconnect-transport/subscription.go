@@ -316,8 +316,10 @@ func subscriptionSession(parent context.Context) (err error) {
 			fail("订阅节点未能建立连接，请更新订阅或选择其它节点。")
 		}
 	}()
-	reader := bufio.NewReader(io.LimitReader(os.Stdin, 65537))
-	line, e := reader.ReadBytes('\n')
+	// Bound the initial frame, not the lifetime of the stdin lease. ReadSlice
+	// fails closed on oversized frames without accumulating more memory.
+	reader := bufio.NewReaderSize(os.Stdin, 65537)
+	line, e := reader.ReadSlice('\n')
 	if e != nil || len(line) > 65536 {
 		return errors.New("invalid request")
 	}
@@ -342,7 +344,8 @@ func subscriptionSession(parent context.Context) (err error) {
 	proxy := nodes[0].Proxy
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	go func() { io.Copy(io.Discard, reader); cancel() }()
+	renew := make(chan struct{}, 1)
+	go readNodeLease(reader, renew, cancel)
 	host := proxy["server"].(string)
 	lookupCtx, lookupCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer lookupCancel()
@@ -489,15 +492,24 @@ func subscriptionSession(parent context.Context) (err error) {
 	emit(map[string]any{"event": "ready", "port": port, "gateway": gateway, "addresses": []string{}, "boundGateway": bound})
 	stopMetrics := monitorNodeTotals(ctx, controllerPort, r.Token, emit)
 	defer stopMetrics()
-	select {
-	case <-ctx.Done():
-		return nil
-	case e := <-done:
-		done <- e
-		if e == nil {
-			return errors.New("core ended")
+	var limiter renewalLimiter
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-renew:
+			ok := !r.LocalProxyOnly && r.TestInterface == "" && limiter.allow(time.Now()) &&
+				reloadNodeAdapter(ctx, controllerPort, r.Token)
+			if ctx.Err() == nil {
+				emit(map[string]any{"event": "upstream_reloaded", "passed": ok})
+			}
+		case e := <-done:
+			done <- e
+			if e == nil {
+				return errors.New("core ended")
+			}
+			return e
 		}
-		return e
 	}
 }
 

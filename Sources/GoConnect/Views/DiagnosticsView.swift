@@ -82,7 +82,7 @@ struct DiagnosticsView: View {
                             statusRow("网络接管", value: store.localProxyPort != nil ? "仅本机代理，未接管" : store.routeSnapshot?.captureMode == "transparent-routes" ? "系统路由 → TUN" : "暂无接管数据", good: nil)
                                 .padding(.vertical, 8)
                             if let health = store.pathHealth {
-                                if let detail = health.diagnosticDetail {
+                                if let detail = store.nodeRenewalMessage.map({ $0 + "下方为上次检测结果。" }) ?? health.diagnosticDetail {
                                     Text(detail)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)

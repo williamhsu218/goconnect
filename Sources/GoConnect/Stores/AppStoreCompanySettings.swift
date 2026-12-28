@@ -29,7 +29,7 @@ extension AppStore {
     }
 
     var companyControlsReady: Bool {
-        hasCompanyAccessSession && phase == "connected" && !testOnly && !recoveryRequired && !networkRecoveryActive &&
+        hasCompanyAccessSession && phase == "connected" && !testOnly && !recoveryRequired && !networkRecoveryActive && !nodeRecovery.pending &&
             !networkService.working && !passwordRequested && !updateOperationBlocked &&
             configurationReadable && companyConfigurationReadable && profileDraft == nil && !companyDraftOpen &&
             routeSnapshot?.state == "ready"

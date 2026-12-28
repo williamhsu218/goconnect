@@ -26,6 +26,11 @@ final class RouteClient {
     static func encodeSession(_ session: inout RouteSession) throws -> Data {
         let encoder = JSONEncoder()
         var data = try encoder.encode(session)
+        // Optional diagnostic metadata must not displace a routing rule or gateway.
+        if data.count > RouteSession.maximumBytes, session.nodeProtocol != nil {
+            session.nodeProtocol = nil
+            data = try encoder.encode(session)
+        }
         while data.count > RouteSession.maximumBytes, var gateways = session.company?.alternateGateways, !gateways.isEmpty {
             gateways.removeLast()
             session.company?.alternateGateways = gateways.isEmpty ? nil : gateways
@@ -64,7 +69,7 @@ final class RouteClient {
     }
 
     @discardableResult
-    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = [], boundGateway: BoundGateway? = nil, directAppDNS: Bool = false, ruleSet: RuleSetSnapshot? = nil) throws -> CompanyReservation? {
+    func start(port: UInt16, token: String, apps: [AllowedApplication], gateway: String, runtime: URL, mode: RoutingMode, directDomains: [DomainRule] = [], remoteNetworks: [String] = [], remoteExcluded: [String] = [], company: CompanyReservation? = nil, directApps: [AllowedApplication] = [], boundGateway: BoundGateway? = nil, directAppDNS: Bool = false, ruleSet: RuleSetSnapshot? = nil, nodeProtocol: String = "anyconnect") throws -> CompanyReservation? {
         let paths = try ApplicationRoutingSupport.routingPaths(for: apps)
         let directPaths: [String]
         if mode == .whitelist {
@@ -82,6 +87,7 @@ final class RouteClient {
                                        token: token, socksPort: port, appPaths: paths, gateway: gateway, routingMode: mode, directDomains: directDomains)
             session.company = company
             session.boundGateway = boundGateway
+            session.nodeProtocol = nodeProtocol
             session.directAppPaths = directPaths
             if mode == .global, directAppDNS, !paths.isEmpty { session.directAppDNS = true }
             session.remoteNetworks = try RemoteNetwork.validated(remoteNetworks)

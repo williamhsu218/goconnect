@@ -11,6 +11,8 @@ public struct NetworkProbeAttempt: Codable, Equatable, Sendable {
     public let firstByteMs: Int64?
     public let httpStatus: Int?
     public let timedOut: Bool?
+    public var startedAt: Int64?
+    public var finishedAt: Int64?
 
     public var targetLabel: String {
         let provider = ["cloudflare": "Cloudflare", "google": "Google", "alidns": "阿里云"][probeTarget] ?? probeTarget
