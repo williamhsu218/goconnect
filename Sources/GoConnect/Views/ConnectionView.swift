@@ -55,7 +55,7 @@ private struct HomeSharedTraffic: View {
     let quota: SubscriptionQuota
 
     var body: some View {
-        let time = source.payload.updated
+        let time = source.payload.usageTimestamp
         let updated = Date(timeIntervalSince1970: Double(time))
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
@@ -65,7 +65,7 @@ private struct HomeSharedTraffic: View {
                     Text(quota.remainingText).font(.callout.weight(.semibold)).monospacedDigit()
                 }
                 HStack(spacing: 8) {
-                    Text(quota.warning ?? quota.usedText)
+                    Text(quota.warning ?? (store.usageRefresh.failedSourceID == source.id ? "自动刷新失败，保留上次用量" : quota.usedText))
                     Spacer(minLength: 0)
                     Text("更新于 \(updated.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))")
                 }

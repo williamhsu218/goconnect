@@ -51,6 +51,7 @@ final class AppStore {
     var showingBackupSettings = false
     var subscriptions: [Subscription] = []
     var updateOperationBlocked = false
+    let usageRefresh: SharedUsageRefresh
     var subscriptionWorking = false
     var subscriptionsReadable = true
     var password = ""
@@ -151,8 +152,11 @@ final class AppStore {
     init(dataDirectory: URL? = nil, diagnostics: FaultDiagnostics = .shared, refreshRuntime: Bool = true,
          transportClient: TransportClient? = nil, routeClient: RouteClient? = nil, publicIPChecker: PublicIPChecker? = nil,
          yunyooUsageStore: YunyooUsageStore? = nil, networkServiceClient: NetworkServiceClient? = nil,
+         usageRefresh: SharedUsageRefresh? = nil,
          measureBackup: (@MainActor (SubscriptionNode) async -> NodeLatencyResult)? = nil,
          discoverCompanyLocalRoutes: @escaping ([String]) -> [CompanyLocalApproval] = CompanyLocalRoutes.candidates) {
+        let usePreferences = dataDirectory == nil && !Product.isTestBuild && ProcessInfo.processInfo.environment["GOCONNECT_DATA_DIR"] == nil
+        self.usageRefresh = usageRefresh ?? SharedUsageRefresh(defaults: usePreferences ? .standard : nil)
         self.discoverCompanyLocalRoutes = discoverCompanyLocalRoutes
         self.networkService = networkServiceClient ?? NetworkServiceClient()
         self.publicIPChecker = publicIPChecker ?? PublicIPChecker()
@@ -253,6 +257,7 @@ final class AppStore {
             Task { @MainActor [weak self] in
                 guard let self else { timer.invalidate(); return }
                 self.company.tickTimeout()
+                self.usageRefresh.tick(self)
                 self.advanceCompanyAccess()
                 self.finishStopping()
             }
@@ -266,7 +271,7 @@ final class AppStore {
     var updateSafetyState: UpdateSafetyState {
         UpdateSafetyState(connectionOrServiceActive: updateNetworkRuntimeActive || networkService.blocksUpdateInstallation,
                           hasUnsavedDraft: profileDraft != nil || companyDraftOpen || routingDraft != nil || ruleSetEditorOpen, isTestingNodes: nodeLatency.isRunning || checkingBackup,
-                          isUpdatingSubscriptions: subscriptionWorking || ruleSetWorking,
+                          isUpdatingSubscriptions: subscriptionWorking || ruleSetWorking || usageRefresh.pending != nil,
                           isMaintainingService: networkService.working || phase == "serviceMaintenance")
     }
     func allowsOperationDuringUpdate() -> Bool {

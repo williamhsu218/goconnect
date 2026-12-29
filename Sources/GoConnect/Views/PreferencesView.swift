@@ -109,6 +109,20 @@ struct PreferencesView: View {
         case .general:
             Form {
                 startupSection
+                if let refresh = store?.usageRefresh {
+                    Section("VPS 共享用量") {
+                        Picker("自动刷新间隔", selection: Binding(get: { refresh.interval }, set: refresh.select)) {
+                            ForEach(SharedUsageInterval.allCases, id: \.self) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                        .accessibilityIdentifier("SharedUsageRefreshInterval")
+                        Text("只读取首页当前节点的共享估算，不更新节点。开启后，未连接 VPN 时也会请求对应订阅。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 MenuBarSettings(showMenuBar: showMenuBar)
             }
             .formStyle(.grouped)

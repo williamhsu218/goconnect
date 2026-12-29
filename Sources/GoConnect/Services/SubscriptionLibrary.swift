@@ -38,6 +38,9 @@ struct SubscriptionPayload: Codable, Equatable, Sendable {
     var updated: Int64
     var userInfo: String
     var unsupportedCount: Int?
+    // Keep the last full catalog update independent from a header-only refresh.
+    var usageRefreshedAt: Int64?
+    var usageTimestamp: Int64 { usageRefreshedAt ?? updated }
 }
 
 struct CatalogRefreshSummary: Equatable, Sendable {
@@ -111,6 +114,19 @@ struct Subscription: Codable, Equatable, Identifiable, Sendable {
         guard selected.payload.url.hasPrefix("local://") else { return nil }
         let sources = catalog.lazy.filter(matches).prefix(2)
         return sources.count == 1 ? sources.first : nil
+    }
+
+    mutating func applySharedUsage(_ header: String, at now: Date) -> Bool {
+        guard header.utf8.count <= 4096 else { return false }
+        var candidate = self
+        candidate.payload.userInfo = header
+        let values = candidate.quotaValues
+        guard values["upload"] != nil, values["download"] != nil,
+              let quota = candidate.quota, quota.estimated, quota.warning == nil,
+              (values["updated"] ?? 0) >= (quotaValues["updated"] ?? 0) else { return false }
+        payload.userInfo = header
+        payload.usageRefreshedAt = Int64(now.timeIntervalSince1970)
+        return true
     }
 
     var quotaValues: [String: Int64] {

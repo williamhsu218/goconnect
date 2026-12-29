@@ -51,6 +51,7 @@ extension AppStore {
     private func loadSubscriptions(importing: Bool, url: String = "", existingID: UUID? = nil, name: String? = nil, fileContent: String? = nil) {
         guard allowsOperationDuringUpdate(), !subscriptionWorking, configurationReadable, subscriptionsReadable, !switchInProgress, !checkingBackup else { return }
         nodeLatency.stop()
+        usageRefresh.cancel()
         subscriptionWorking = true
         Task {
             defer { subscriptionWorking = false }

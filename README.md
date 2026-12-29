@@ -17,7 +17,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 应用支持接入用户自备的 AnyConnect VPN 服务凭据，或 Clash YAML 格式的 HTTPS 订阅，也可导入本地 Clash YAML 文件。支持 VLESS + REALITY 的 TCP（含 Vision）和 gRPC 线路。**GoConnect 不提供 VPN 服务、节点、账号或订阅**，需要使用你自己的服务。
 
-**2.2.14 共享流量更新**　首页可查看并刷新当前节点的 VPS 共享用量估算。订阅管理中可查看统计起点与下次重置时间。详见[更新说明](docs/RELEASE_2.2.14.md)。
+**2.2.14 共享流量更新**　首页可查看并刷新当前节点的 VPS 共享用量估算。在「设置 → 通用」中可以选择自动刷新间隔，默认关闭。订阅管理中可查看统计起点与下次重置时间。详见[更新说明](docs/RELEASE_2.2.14.md)。
 
 ## 核心特性
 

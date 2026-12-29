@@ -155,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             FaultDiagnostics.shared.record(.appStopping)
             menuBar?.tearDown(); store.nodeLatency.stop(); store.disconnect(source: .appTermination)
         }
+        store.usageRefresh.cancel()
         store.trafficHistory.flush()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

@@ -15,7 +15,7 @@ struct YunyooRelaySettings: Codable {
     let subscriptionURL: String
 }
 
-private final class RelayNoRedirect: NSObject, URLSessionTaskDelegate {
+final class RelayNoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
