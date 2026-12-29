@@ -97,6 +97,22 @@ struct Subscription: Codable, Equatable, Identifiable, Sendable {
         return true
     }
 
+    /// Match the running node including its credentials. An address or display
+    /// name alone can belong to several unrelated plans on a shared server.
+    static func sharedUsageSource(for node: SubscriptionNode?, selected: Subscription?,
+                                  in catalog: [Subscription]) -> Subscription? {
+        guard let node, let selected else { return nil }
+        func matches(_ source: Subscription) -> Bool {
+            source.payload.url.hasPrefix("https://") &&
+                source.quotaValues["estimated"] == 1 &&
+                source.payload.nodes.contains(node) && source.quota != nil
+        }
+        if matches(selected) { return selected }
+        guard selected.payload.url.hasPrefix("local://") else { return nil }
+        let sources = catalog.lazy.filter(matches).prefix(2)
+        return sources.count == 1 ? sources.first : nil
+    }
+
     var quotaValues: [String: Int64] {
         var result: [String: Int64] = [:]
         for field in payload.userInfo.split(separator: ";") {
@@ -105,19 +121,63 @@ struct Subscription: Codable, Equatable, Identifiable, Sendable {
         }
         return result
     }
-    var quotaText: String? {
-        var values: [String: Int64] = [:]
-        for item in payload.userInfo.split(separator: ";") {
-            let pair = item.split(separator: "=", maxSplits: 1)
-            if pair.count == 2 { values[pair[0].trimmingCharacters(in: .whitespaces)] = Int64(pair[1].trimmingCharacters(in: .whitespaces)) }
+    var quota: SubscriptionQuota? { SubscriptionQuota(values: quotaValues) }
+    var quotaText: String? { quota?.summary }
+}
+
+struct SubscriptionQuota: Equatable {
+    let total: Int64
+    let used: Int64
+    let estimated: Bool
+    let warning: String?
+    let detail: String?
+
+    init?(values: [String: Int64]) {
+        guard let total = values["total"], total > 0,
+              values["upload"] != nil || values["download"] != nil else { return nil }
+        let up = values["upload"] ?? 0, down = values["download"] ?? 0
+        guard up >= 0, down >= 0 else { return nil }
+        self.total = total
+        used = up > Int64.max - down ? Int64.max : up + down
+        estimated = values["estimated"] == 1
+        warning = values["auth_required"] == 1 ? "授权已过期，显示上次用量" :
+            values["stale"] == 1 ? "更新未成功，显示上次用量" : nil
+        var parts = [String]()
+        if estimated {
+            if let start = Self.date(values["since"], beijing: true) { parts.append("\(start) 起算") }
+            if let reset = Self.date(values["reset"], beijing: true) { parts.append("\(reset) 重置") }
+            if !parts.isEmpty { parts.append("北京时间") }
+        } else {
+            if let updated = Self.date(values["updated"]) { parts.append("用量更新于 \(updated)") }
+            if let expiry = Self.date(values["expire"]) { parts.append("\(expiry) 到期") }
         }
-        guard let total = values["total"], total > 0 else { return nil }
-        let upload = max(0, values["upload"] ?? 0), download = max(0, values["download"] ?? 0)
-        let used = upload > Int64.max - download ? Int64.max : upload + download
-        let remaining = used >= total ? 0 : total - used
-        var text = "剩余 \(ByteCountFormatter.string(fromByteCount: remaining, countStyle: .binary)) · 已用 \(ByteCountFormatter.string(fromByteCount: used, countStyle: .binary)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .binary))"
-        if let expiry = values["expire"], expiry > 0 { text += " · 到期 " + Date(timeIntervalSince1970: Double(expiry)).formatted(date: .abbreviated, time: .omitted) }
-        return text
+        detail = parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    var remaining: Int64 { max(0, total - used) }
+    var fraction: Double { min(1, Double(used) / Double(total)) }
+    var remainingText: String { "剩余 \(Self.amount(remaining))" }
+    var usedText: String { "已用 \(Self.amount(used)) / \(Self.amount(total))" }
+    var summary: String {
+        [warning, estimated ? "整机共享估算" : nil, remainingText, usedText, detail]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private static func amount(_ bytes: Int64) -> String {
+        if bytes == 0 { return "0 GiB" }
+        if bytes < 10_737_419 { return "<0.01 GiB" }
+        let value = Double(bytes) / 1_073_741_824
+        return String(format: bytes.isMultiple(of: 1_073_741_824) ? "%.0f GiB" : "%.2f GiB", value)
+    }
+
+    private static func date(_ epoch: Int64?, beijing: Bool = false) -> String? {
+        guard let epoch, (1..<253_402_300_800).contains(epoch) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        if beijing { formatter.timeZone = TimeZone(secondsFromGMT: 8 * 3600) }
+        formatter.dateFormat = beijing ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: Double(epoch)))
     }
 }
 

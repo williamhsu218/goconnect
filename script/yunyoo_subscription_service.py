@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Private subscription/usage relay. Never log URLs, tokens or provider bodies."""
+import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import http.server
@@ -114,10 +116,128 @@ def usage_header(quota, status):
     return f"upload=0; download={used}; total={total}; updated={quota['updated']}; stale={int(stale)}; auth_required={int(status in ('auth_required', 'not_authorized'))}"
 
 
+BEIJING = timezone(timedelta(hours=8))
+
+
+def month_bounds(now):
+    first = datetime.fromtimestamp(now, BEIJING).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    following = (first + timedelta(days=32)).replace(day=1)
+    return int(first.timestamp()), int(following.timestamp())
+
+
+def advance_meter(previous, now, boot, started, rx, tx):
+    """Accumulate one public NIC, never the tunnels or the provider's old usage."""
+    first, reset = month_bounds(now)
+    if min(rx, tx, started) < 0 or started > now or not boot:
+        raise ValueError("invalid sample")
+    if previous is not None:
+        if previous["updated"] > now:
+            raise ValueError("clock moved backwards")
+        if (previous["version"] != 1 or not previous["boot"]
+                or any(type(previous[k]) is not int or previous[k] < 0 for k in
+                       ("updated", "since", "rx", "tx", "download", "upload"))
+                or previous["since"] > previous["updated"]):
+            raise ValueError("invalid checkpoint")
+    same_month = previous is not None and previous["updated"] >= first
+    same_boot = previous is not None and previous["boot"] == boot
+    # First install counts from boot only when it falls within this cycle.
+    if previous is None:
+        since = started if started >= first else now
+    else:
+        since = previous["since"] if same_month else first
+    state = dict(version=1, updated=now, boot=boot, since=since, reset=reset, rx=rx, tx=tx)
+    for name, key, current in (("download", "rx", rx), ("upload", "tx", tx)):
+        if same_boot:
+            delta = current - previous[key] if current >= previous[key] else current
+            if not same_month:
+                # Split a sample straddling midnight by elapsed time.
+                delta = delta * (now - first) // (now - previous["updated"])
+        elif started >= first:
+            delta = current
+        elif previous is not None:
+            delta = current * (now - first) // (now - started)
+        else:
+            delta = 0
+        state[name] = delta + (previous[name] if same_month else 0)
+    return state
+
+
+def nic_sample(interface):
+    stats = Path("/sys/class/net") / interface / "statistics"
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    with open("/proc/stat") as system:
+        started = int(next(line for line in system if line.startswith("btime ")).split()[1])
+    rx = int((stats / "rx_bytes").read_text())
+    tx = int((stats / "tx_bytes").read_text())
+    return int(time.time()), boot, started, rx, tx
+
+
+class SharedMeter:
+    """Read-only subscriptions use isolated credentials; no cloud account access."""
+    def __init__(self, settings, checkpoint):
+        self.interface = settings["interface"]
+        self.total = int(settings["total"])
+        if self.total <= 0 or not self.interface.isalnum():
+            raise ValueError("invalid meter settings")
+        self.feeds = {}
+        for key in ("meter-go", "meter-ios"):
+            feed = settings[key]
+            self.feeds[key] = (feed["digest"], base64.b64decode(feed["body"], validate=True))
+        self.checkpoint = checkpoint
+        self.lock = threading.Lock()
+
+    def sample(self):
+        with self.lock:
+            # A malformed checkpoint must never appear as a fresh, unused plan.
+            try:
+                previous = json.loads(self.checkpoint.read_text())
+                if not isinstance(previous, dict):
+                    raise ValueError("invalid checkpoint")
+            except FileNotFoundError:
+                previous = None
+            current = advance_meter(previous, *nic_sample(self.interface))
+            if current != previous:
+                atomic_json(self.checkpoint, current)
+            return current
+
+    def run(self):
+        while True:
+            try:
+                current = self.sample()
+                wait = min(60, max(1, current["reset"] - time.time()))
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, OverflowError):
+                wait = 30
+            time.sleep(wait)
+
+    def feed(self, handler, kind, token):
+        digest, body = self.feeds[kind]
+        if not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), digest):
+            handler.reply(404, b"{}")
+            return
+        try:
+            usage = self.sample()
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, OverflowError):
+            handler.reply(503, b'{"error":"meter unavailable"}')
+            return
+        info = f"upload={usage['upload']}; download={usage['download']}; total={self.total}"
+        if kind == "meter-go":
+            info += (f"; estimated=1; since={usage['since']}; reset={usage['reset']}"
+                     f"; updated={usage['updated']}")
+            name, mime = "Tokyo-shared.yaml", "application/yaml; charset=utf-8"
+        else:
+            name, mime = "Tokyo-shared.txt", "text/plain; charset=utf-8"
+        handler.reply(200, body, mime, {
+            "content-disposition": "attachment; filename=" + name,
+            "subscription-userinfo": info,
+            "profile-title": "base64:" + base64.b64encode("东京 · 整机共享估算".encode()).decode(),
+        })
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PrivateSubscription"
     config = {}
+    meter = None
 
     def setup(self):
         self.request.settimeout(10)
@@ -137,11 +257,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_GET(self):
         kind, _, token = self.path.lstrip("/").partition("/")
-        if kind not in ("s", "q") or not hmac.compare_digest(token, self.config["read_token"]):
+        if self.meter and kind in self.meter.feeds:
+            self.meter.feed(self, kind, token)
+            return
+        if self.command == "HEAD" or kind not in ("s", "q") or not hmac.compare_digest(token, self.config["read_token"]):
             self.reply(404, b"{}")
             return
         status = collect(self.config)
@@ -227,6 +354,10 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(config["certificate"], config["private_key"])
     httpd.tls_context = context
+    settings = CONFIG.with_name("network-meter.json")
+    if settings.exists():
+        Handler.meter = SharedMeter(json.loads(settings.read_text()), STATE / "network-meter.json")
+        threading.Thread(target=Handler.meter.run, name="shared-meter", daemon=True).start()
     httpd.serve_forever()
 
 

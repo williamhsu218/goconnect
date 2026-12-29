@@ -26,6 +26,10 @@ extension AppStore {
         guard let selection = configuration.activeConnection.subscription else { return nil }
         return selectedSubscription?.node(for: selection)
     }
+    var homeUsageSubscription: Subscription? {
+        Subscription.sharedUsageSource(for: sessionSubscriptionNode ?? selectedSubscriptionNode,
+                                       selected: selectedSubscription, in: subscriptions)
+    }
     var activeRetainedSubscriptionNode: SubscriptionNode? {
         guard let selection = configuration.activeConnection.subscription else { return nil }
         return selectedSubscription?.retainedNode(for: selection)

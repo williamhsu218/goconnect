@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -225,5 +229,56 @@ func TestDomainRuleValidationAndPrecedence(t *testing.T) {
 		if makeConfig(r, "", "utun99", 12345)["sniffer"].(map[string]any)["enable"] != false {
 			t.Fatal("empty domain list should not enable sniffer")
 		}
+	}
+}
+
+type subscriptionRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f subscriptionRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSubscriptionRetryBoundaries(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		failure   error
+		status    int
+		recoverAt int
+		want      int
+	}{
+		{"early close", io.EOF, 200, 2, 2},
+		{"connection reset", syscall.ECONNRESET, 200, 3, 3},
+		{"retry exhausted", io.ErrUnexpectedEOF, 0, 0, 3},
+		{"tls rejection", errors.New("certificate invalid"), 0, 0, 1},
+		{"unauthorized", nil, 403, 1, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := 0
+			req, _ := http.NewRequest(http.MethodGet, "https://example.invalid/sub", nil)
+			client := &http.Client{Transport: subscriptionRoundTrip(func(r *http.Request) (*http.Response, error) {
+				n++
+				if r.URL.String() != req.URL.String() || r.Method != http.MethodGet {
+					t.Fatal("changed subscription request")
+				}
+				if n == tt.recoverAt {
+					return &http.Response{StatusCode: tt.status, Body: http.NoBody}, nil
+				}
+				return nil, tt.failure
+			})}
+			resp, err := requestSubscription(client, req)
+			if n != tt.want || (tt.status == 0) != (err != nil) || (tt.status != 0 && resp.StatusCode != tt.status) {
+				t.Fatalf("attempts=%d err=%v", n, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.invalid/sub", nil)
+	n := 0
+	client := &http.Client{Transport: subscriptionRoundTrip(func(*http.Request) (*http.Response, error) {
+		n++
+		cancel()
+		return nil, io.EOF
+	})}
+	if _, err := requestSubscription(client, req); err == nil || n != 1 {
+		t.Fatal("cancelled refresh retried")
 	}
 }

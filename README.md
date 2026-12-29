@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.13/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
+  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.14/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">GoConnect</h1>
 
 <p align="center">
   面向 Apple Silicon Mac 的原生网络代理与 AnyConnect 客户端<br />
-  <strong>当前版本 v2.2.13（Build 98）</strong>
+  <strong>当前版本 v2.2.14（Build 99）</strong>
 </p>
 
 ---
@@ -17,7 +17,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 应用支持接入用户自备的 AnyConnect VPN 服务凭据，或 Clash YAML 格式的 HTTPS 订阅，也可导入本地 Clash YAML 文件。支持 VLESS + REALITY 的 TCP（含 Vision）和 gRPC 线路。**GoConnect 不提供 VPN 服务、节点、账号或订阅**，需要使用你自己的服务。
 
-**2.2.13 网络稳定性更新**　诊断页可区分响应慢、短暂波动和连续失败。测速改为两个站点依次检测。原网络正常、代理持续异常时，应用可尝试重建当前节点的上游连接。详见[更新说明](docs/RELEASE_2.2.13.md)和[发布验收记录](docs/PUBLISH_2.2.13_2026-12-28.md)。
+**2.2.14 共享流量更新**　首页可查看并刷新当前节点的 VPS 共享用量估算。订阅管理中可查看统计起点与下次重置时间。详见[更新说明](docs/RELEASE_2.2.14.md)。
 
 ## 核心特性
 
@@ -48,8 +48,8 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ### 获取应用
 
-- **本版更新**：[线路检测、备用测速与上游连接恢复](docs/RELEASE_2.2.13.md)
-- **最新发布包**：[GoConnect-2.2.13-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.13/GoConnect-2.2.13-macos-arm64.zip)
+- **本版更新**：[首页共享流量与订阅刷新](docs/RELEASE_2.2.14.md)
+- **最新发布包**：[GoConnect-2.2.14-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.14/GoConnect-2.2.14-macos-arm64.zip)
 - **完整发布页**：[GitHub Releases / Latest](https://github.com/williamhsu218/goconnect/releases/latest)
 
 ### 首次安装与权限
@@ -80,6 +80,8 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ## 边界与已知限制
 
+2.2.14 的共享估算需要订阅服务提供数据，统计整机所有设备和服务的收发流量，实际计费以服务商账单为准。详见[统计与刷新说明](docs/DIAGNOSTICS.md#订阅管理里的共享用量估算)。
+
 2.2.13 已通过隔离测试，包括本机 HY2 连接失效后的恢复。真实线路测速、系统接管下的上游恢复和新版在线更新弹窗仍需实机验证。现有长连接可能中断。建议先保存草稿和备份配置，待方便断开 VPN 时确认安装，再到「诊断」升级配套网络服务。详见[验证范围](docs/P1_NETWORK_STABILITY_2026-12-28.md)。
 
 - **1.0.16 本轮验收范围**：名单与全局模式按 IPv4/TCP 放行。测试所选 VPS 仅提供 IPv4 出口，IPv6-only 端到端未通过，需在支持 IPv6 出口的环境另行验收；公司副线按要求未在公司 LAN 重做实链路认证。详见 [本轮发布与验收记录](docs/PUBLISH_1.0.16_2026-11-10.md)。
@@ -98,9 +100,9 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ## 源码构建与许可协议
 
-- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.13 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.13) · [构建说明](docs/BUILD.md)
+- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.14 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.14) · [构建说明](docs/BUILD.md)
 - **版本与发布规范**：版本更新机制详见 [docs/UPDATES.md](docs/UPDATES.md)，发布规范详见 [docs/RELEASING.md](docs/RELEASING.md)。
-- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.13/THIRD_PARTY.md)
+- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.14/THIRD_PARTY.md)
 
 ## 问题与反馈
 

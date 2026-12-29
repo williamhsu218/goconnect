@@ -1,3 +1,4 @@
+from contextlib import closing
 import importlib.util
 import http.client
 import http.server
@@ -143,6 +144,87 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(values, ["refreshing"])
         self.assertIsNone(relay.read_json(self.state / "quota.json"))
         self.assertEqual(relay.read_json(self.state / "health.json")["status"], "refreshing")
+
+
+
+class SharedMeterTests(unittest.TestCase):
+    first = int(relay.datetime(2027, 1, 1, tzinfo=relay.BEIJING).timestamp())
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "meter.json"
+        self.config = {"interface": "eth0", "total": 1024 ** 4}
+        for kind in ("meter-go", "meter-ios"):
+            self.config[kind] = {"digest": relay.hashlib.sha256(kind.encode()).hexdigest(),
+                                 "body": relay.base64.b64encode(kind.encode()).decode()}
+        self.meter = relay.SharedMeter(self.config, self.path)
+
+    def test_boot_restart_and_independent_counter_reset(self):
+        with patch.object(relay, "nic_sample", side_effect=[
+            (self.first + 60, "one", self.first + 10, 150, 200),
+            (self.first + 70, "one", self.first + 10, 160, 245),
+            (self.first + 70, "one", self.first + 10, 160, 245),
+            (self.first + 90, "one", self.first + 10, 5, 300),
+            (self.first + 100, "two", self.first + 95, 55, 100),
+        ]):
+            old = self.meter.sample()
+            self.assertEqual((old["since"], old["download"], old["upload"]), (self.first + 10, 150, 200))
+            second = self.meter.sample()
+            restarted = relay.SharedMeter(self.config, self.path)
+            self.assertEqual(restarted.sample(), second)
+            restarted.sample()
+            final = restarted.sample()
+            self.assertEqual((final["download"], final["upload"], final["since"]), (220, 400, old["since"]))
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_new_year_midnight_and_crossing_sample(self):
+        f = self.first
+        before = relay.advance_meter(None, f - 20, "a", f - 300, 1000, 2000)
+        self.assertEqual(before["reset"], f)
+        exact = relay.advance_meter(before, f, "a", f - 300, 1020, 2020)
+        self.assertEqual((exact["download"], exact["upload"], exact["reset"]), (0, 0, f + 31 * 86400))
+        after = relay.advance_meter(before, f + 10, "a", f - 300, 1060, 2090)
+        self.assertEqual((after["since"], after["download"], after["upload"]), (f, 20, 30))
+        reboot = relay.advance_meter(before, f + 10, "b", f + 5, 80, 90)
+        self.assertEqual((reboot["download"], reboot["upload"]), (80, 90))
+        late = relay.advance_meter(None, f + 80, "a", f - 300, 4000, 5000)
+        self.assertEqual((late["since"], late["download"], late["upload"]), (f + 80, 0, 0))
+        with self.assertRaises(ValueError):
+            relay.advance_meter(after, f - 10, "a", f - 300, 1062, 2100)
+
+    def test_feeds_are_read_only_no_provider_and_fail_closed(self):
+        class Plain(relay.Handler):
+            def setup(self):
+                http.server.BaseHTTPRequestHandler.setup(self)
+        Plain.meter = self.meter
+        Plain.config = {"read_token": "legacy", "write_token": "admin"}
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Plain)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def request(path, method="GET"):
+            with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as conn:
+                conn.request(method, path)
+                resp = conn.getresponse()
+                return resp.status, resp.getheader("subscription-userinfo"), resp.read()
+
+        with patch.object(relay, "nic_sample", return_value=(self.first+60, "a", self.first+10, 321, 654)), \
+             patch.object(relay, "collect") as provider:
+            for path in ("/meter-go/legacy", "/meter-go/meter-ios", "/meter-ios/meter-go", "/q/meter-go"):
+                self.assertEqual(request(path)[0], 404)
+            status, info, payload = request("/meter-go/meter-go")
+            self.assertEqual((status, payload), (200, b"meter-go"))
+            self.assertIn("estimated=1", info)
+            self.assertIn(f"since={self.first+10}", info)
+            ios = request("/meter-ios/meter-ios", "HEAD")
+            self.assertEqual(ios, (200, "upload=654; download=321; total=1099511627776", b""))
+            self.assertEqual(request("/meter-ios/meter-ios")[2], b"meter-ios")
+            self.path.write_text("broken")
+            self.assertEqual(request("/meter-go/meter-go")[0:2], (503, None))
+            self.assertEqual(self.path.read_text(), "broken")
+            provider.assert_not_called()
 
 
 if __name__ == "__main__":

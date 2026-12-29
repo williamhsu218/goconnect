@@ -173,7 +173,15 @@ struct SubscriptionsView: View {
             .onAppear { nameFocused = true }
         }
         .onChange(of: store.subscriptionWorking) { before, working in
-            if adding && before && !working && !store.isError { adding = false; name = ""; address = "" }
+            if adding && before && !working && !store.isError {
+                let addedURL = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let added = store.subscriptions.first(where: { $0.payload.url == addedURL }) {
+                    selectedSubscriptionID = added.id
+                }
+                adding = false
+                name = ""
+                address = ""
+            }
         }
         .confirmationDialog("删除订阅？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
             Button("删除订阅", role: .destructive) { store.removeSubscription(item); deleting = nil }
@@ -281,6 +289,9 @@ private struct SubscriptionNodesView: View {
         let retainedNode = selection.flatMap { item.retainedNode(for: $0) }
         VStack(alignment: .leading, spacing: 12) {
             PageHeading(title: item.payload.name, subtitle: "\(item.payload.nodes.count) 个节点 · 更新于 \(updated)")
+            if let quota = item.quota {
+                SubscriptionUsageCard(quota: quota)
+            }
             HStack(spacing: 10) {
                 InlineSearchField(prompt: "搜索节点名称或协议", text: $search)
                     .frame(maxWidth: 230)

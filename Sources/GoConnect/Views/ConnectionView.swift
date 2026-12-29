@@ -33,6 +33,10 @@ struct ConnectionView: View {
                         ApplicationRoutingCard(store: store)
                         Divider().padding(.vertical, 8)
                         TrafficUsageCard(store: store)
+                        if let source = store.homeUsageSubscription, let quota = source.quota {
+                            Divider().padding(.vertical, 8)
+                            HomeSharedTraffic(store: store, source: source, quota: quota)
+                        }
                     }
                 }
             }
@@ -40,6 +44,47 @@ struct ConnectionView: View {
             .padding(.horizontal, AppTheme.pagePadding)
             .padding(.vertical, 22)
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+/// The per-server estimate is separate from the Mac's own traffic history.
+private struct HomeSharedTraffic: View {
+    @Bindable var store: AppStore
+    let source: Subscription
+    let quota: SubscriptionQuota
+
+    var body: some View {
+        let time = source.payload.updated
+        let updated = Date(timeIntervalSince1970: Double(time))
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Label("VPS 共享估算", systemImage: "chart.pie").font(.callout.weight(.medium))
+                    Spacer(minLength: 0)
+                    Text(quota.remainingText).font(.callout.weight(.semibold)).monospacedDigit()
+                }
+                HStack(spacing: 8) {
+                    Text(quota.warning ?? quota.usedText)
+                    Spacer(minLength: 0)
+                    Text("更新于 \(updated.formatted(.dateTime.month().day().hour().minute().locale(Locale(identifier: "zh_CN"))))")
+                }
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .help("\(source.payload.name) · \(quota.summary)")
+            if store.subscriptionWorking {
+                ProgressView().controlSize(.small).frame(width: 28)
+            } else {
+                Button("更新订阅", systemImage: "arrow.clockwise") { store.updateSubscription(source) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .frame(width: 28, height: 28)
+                    .help("更新「\(source.payload.name)」的节点和共享流量估算")
+                    .disabled(store.updateOperationBlocked || store.switchInProgress ||
+                              store.checkingBackup || store.nodeLatency.isRunning ||
+                              !store.configurationReadable || !store.subscriptionsReadable)
+            }
         }
     }
 }

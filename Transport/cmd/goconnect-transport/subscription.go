@@ -268,23 +268,50 @@ func subscriptionCommand(ctx context.Context, importing bool) error {
 	return nil
 }
 
+// A subscription refresh is a read-only GET. Retry only transport interruptions
+// before a response arrives, preserving the same route, TLS checks and deadline.
+func requestSubscription(client *http.Client, req *http.Request) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := client.Do(req.Clone(req.Context()))
+		if err == nil || resp != nil || attempt >= 2 || req.Context().Err() != nil {
+			return resp, err
+		}
+		var networkError net.Error
+		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+			!errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.EPIPE) &&
+			!(errors.As(err, &networkError) && networkError.Timeout()) {
+			return nil, err
+		}
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(time.Duration(attempt+1) * 200 * time.Millisecond):
+		}
+	}
+}
+
 func fetchSubscriptionData(ctx context.Context, rawURL string) (subscriptionData, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
 		fail("请输入 HTTPS 订阅地址。")
 		return subscriptionData{}, errors.New("invalid URL")
 	}
-	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	client := http.Client{CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || r.URL.Scheme != "https" {
 			return errors.New("unsafe redirect")
 		}
 		return nil
 	}}
-	req, _ := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return subscriptionData{}, errors.New("invalid URL")
+	}
 	// Some providers select their modern AnyTLS/Hysteria2 template only for
 	// the Clash Verge client family. Preserve that subscription compatibility.
 	req.Header.Set("User-Agent", "clash-verge/v2.5.2")
-	resp, err := client.Do(req)
+	resp, err := requestSubscription(&client, req)
 	if err != nil {
 		fail("订阅更新失败，请检查网络或订阅有效期。已保留上次内容。")
 		return subscriptionData{}, errors.New("fetch failed")
