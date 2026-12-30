@@ -6,16 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://github.com/williamhsu218/goconnect/releases</link>
     <description>GoConnect signed updates</description>
     <item>
-      <title>GoConnect 2.2.14</title>
-      <pubDate>Tue, 29 Dec 2026 02:06:20 +0000</pubDate>
-      <sparkle:version>99</sparkle:version>
-      <sparkle:shortVersionString>2.2.14</sparkle:shortVersionString>
+      <title>GoConnect 2.2.15</title>
+      <pubDate>Wed, 30 Dec 2026 09:46:15 +0000</pubDate>
+      <sparkle:version>100</sparkle:version>
+      <sparkle:shortVersionString>2.2.15</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <description>首页可查看 VPS 共享流量估算，在设置的通用页选择自动刷新间隔。默认关闭，开启后即使未连接 VPN 也会查询对应订阅，不会换节点。请先保存草稿，等方便断开 VPN 时再确认安装。更新后请按诊断提示升级网络服务。</description>
-      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.14/GoConnect-2.2.14-macos-arm64.zip" length="37173257" type="application/octet-stream" sparkle:edSignature="QMmAtsluWQ/m85hnEAYU9STKfZpqx1iSydhPQXXuB1U3Q3beAiT3F12zmkzR2LBNOsfds1O4zK9/AWg8+GXGAw=="></enclosure>
+      <description>移除本机历史流量统计，保留实时网速、本次会话用量和 VPS 共享估算。旧记录保留在原处。修复 FakeIP 环境下国内规则集无法在线下载的问题。请先保存草稿，等方便断开 VPN 时再确认安装，更新后按诊断提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.15/GoConnect-2.2.15-macos-arm64.zip" length="36995468" type="application/octet-stream" sparkle:edSignature="BR3T7C6R7PCiS+nXFfhPvRHatYM4sNg37nWDWyRD3kjRHibY4G6wF8rUfsAWESaGLc+EBaSFR/cpfxjeHeH6Cg=="></enclosure>
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: WXLXcO0gcjldQDt0b6rbSIr0BPiKD6CxxiGqHcIjvkY6bU8cJC394oQJFj2/DBO9dd221lRQlXe18xfP1FxCBw==
-length: 1497
+edSignature: doQbaSF+xIYq3HyX57fsoKi4kEB7NwjOKoRAXdiOXoPZUlSzTIycLblt8uLUiCxI5pAC0E9dVGIId1J0vIndCw==
+length: 1507
 -->
