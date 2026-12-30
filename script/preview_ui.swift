@@ -19,6 +19,7 @@ struct GoConnectPreviewApp: App {
             WorkspaceCommands(store: controller.store)
             CommandMenu("测试场景") {
                 Button("主线路已连接") { controller.seed("connected") }
+                Button("VPS 共享估算") { controller.seed("shared") }
                 Button("未连接") { controller.seed("off") }
                 Button("全局模式") { controller.seed("global") }
                 Button("双线路已连接") { controller.seed("dual") }
@@ -35,7 +36,7 @@ struct GoConnectPreviewApp: App {
                     set: { controller.reduceMotion = $0 }
                 ))
                 Divider()
-                ForEach(["reconnecting", "failed", "connecting", "diagnostic", "tunnel", "long", "stale", "empty", "sparse", "recovery"], id: \.self) { scenario in
+                ForEach(["reconnecting", "failed", "connecting", "diagnostic", "tunnel", "long", "stale", "empty", "recovery"], id: \.self) { scenario in
                     Button(scenario) { controller.seed(scenario) }
                 }
             }
@@ -136,35 +137,10 @@ final class PreviewController {
             snapshot.company = state
             store.routeSnapshot = snapshot
         }
-        store.trafficProfileID = configuration.activeProfileID
-        if name != "empty" {
-            let calendar = store.trafficHistory.calendar
-            let today = calendar.startOfDay(for: Date())
-            if name == "sparse" {
-                for (hour, received, sent) in [(0, 0, 0), (2, 125_829_120, 4_194_304)] {
-                    guard let sample = calendar.date(byAdding: .hour, value: hour, to: today), sample <= Date() else { continue }
-                    store.trafficHistory.recordSample(profileID: configuration.activeProfileID, name: configuration.activeConnection.displayName,
-                        received: UInt64(received), sent: UInt64(sent), at: sample)
-                }
-            } else {
-                for day in 0..<45 {
-                    guard let date = calendar.date(byAdding: .day, value: -day, to: today) else { continue }
-                    for hour in 0..<24 {
-                        guard let sample = calendar.date(byAdding: .hour, value: hour, to: date), sample <= Date() else { continue }
-                        store.trafficHistory.recordSample(profileID: configuration.activeProfileID, name: configuration.activeConnection.displayName,
-                            received: UInt64((day % 7 + 1) * (hour % 5 + 1)) * 20_971_520,
-                            sent: UInt64((day % 3 + 1) * (hour % 4 + 1)) * 1_048_576, at: sample)
-                    }
-                }
-            }
-            if let priorYear = calendar.date(byAdding: .year, value: -1, to: today) {
-                store.trafficHistory.recordSample(profileID: configuration.activeProfileID, name: configuration.activeConnection.displayName, received: 8_589_934_592, sent: 536_870_912, at: priorYear)
-            }
-            store.trafficHistory.flush()
-        }
         store.catalog = apps
         let now = Int64(Date().timeIntervalSince1970)
-        let quota = "upload=4294967296; download=214748364800; total=1099511627776; updated=\(now)" + (name == "stale" ? "; stale=1; auth_required=1" : "")
+        var quota = "upload=4294967296; download=214748364800; total=1099511627776; updated=\(now)" + (name == "stale" ? "; stale=1; auth_required=1" : "")
+        if name == "shared" { quota += "; estimated=1" }
         var sampleNodes = [
             SubscriptionNode(name: "Tokyo Japan", type: "hysteria2", proxy: [:]),
             SubscriptionNode(name: "Singapore", type: "hysteria2", proxy: [:])
@@ -226,7 +202,7 @@ final class PreviewController {
         if let page = command["page"] as? String {
             let pages: [String: Page] = [
                 "connection": .connection, "profiles": .profiles, "subscriptions": .subscriptions,
-                "traffic": .traffic, "applications": .applications, "exclusions": .exclusions,
+                "applications": .applications, "exclusions": .exclusions,
                 "directRules": .directRules, "diagnostics": .diagnostics
             ]
             if let target = pages[page] { store.page = target }

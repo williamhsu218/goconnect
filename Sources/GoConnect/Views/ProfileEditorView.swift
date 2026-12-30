@@ -65,11 +65,6 @@ struct ProfileEditorView: View {
 
     private var profileActions: some View {
         HStack(spacing: 8) {
-            Button("查看线路流量", systemImage: "chart.bar.xaxis") { store.showTraffic(for: draft.id) }
-                .labelStyle(.iconOnly)
-                .appActionStyle()
-                .disabled(draft.isNew)
-                .help(draft.isNew ? "保存线路后可查看流量" : "查看这条线路的流量统计")
             Button("放弃更改") { store.cancelProfileEditing() }
                 .appActionStyle().disabled(!store.profileDraftHasChanges)
             Button("保存线路", systemImage: "checkmark") { store.saveProfileDraft() }

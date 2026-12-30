@@ -1,5 +1,7 @@
 # 按线路记录本机流量 · 2026-11-05
 
+> 历史记录。2.2.15 起已移除此功能，旧数据库保留供回退使用。下方源码链接指向仍提供本机统计的 2.2.14。
+
 **最新状态（2026-11-06）：隔离 UI 验收及修复后的 112 项 Swift 测试、生产构建通过；未安装或发布，未验证真实线路流量对账。** 详见[本轮 UI 验收记录](UI_ACCEPTANCE_2026-11-06.md)。下文保留 11-05 的实现与构建过程；没有替换当前运行的 GoConnect，没有操作 VPN、VPS 或正式分发包。
 
 用户参考会话 `01a19123-18fa-7a60-82bc-9a688d0593f1` 中的 Cookie 到期问题，要求移除订阅套餐余量展示，改为每条线路的本机流量统计。旧方案依赖服务商认证；新候选的统计与展示均不需要服务商登录。
@@ -33,14 +35,14 @@ Claude Code 以 `claude-opus-5-5 --effort xhigh` 实际完成两个新视图及�
 
 | 文件 | 内容 |
 | --- | --- |
-| [ProfileTraffic.swift](../Sources/GoConnectCore/ProfileTraffic.swift) | 统计粒度、上下行合计、线路身份、时区和时间聚合；未记录与零的语义。 |
-| [TrafficHistoryDatabase.swift](../Sources/GoConnect/Services/TrafficHistoryDatabase.swift) | SQLite schema、校验、事务、精确计数和受保护文件访问。 |
-| [ProfileTrafficStore.swift](../Sources/GoConnect/Stores/ProfileTrafficStore.swift) | 会话增量、核心归零、持久化、定时保存与重试。 |
-| [AppStore.swift](../Sources/GoConnect/Stores/AppStore.swift) | ready/stats/stop 接入、统计页导航；旧套餐模块按需初始化。 |
-| [GoConnectApp.swift](../Sources/GoConnect/App/GoConnectApp.swift) | 退出时保存待写历史。 |
-| [TrafficHistoryView.swift](../Sources/GoConnect/Views/TrafficHistoryView.swift) / [TrafficUsageCard.swift](../Sources/GoConnect/Views/TrafficUsageCard.swift) | 统计页与连接页摘要，原生 Charts、选择器、时段导航和明细。 |
+| [ProfileTraffic.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnectCore/ProfileTraffic.swift) | 统计粒度、上下行合计、线路身份、时区和时间聚合；未记录与零的语义。 |
+| [TrafficHistoryDatabase.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/Services/TrafficHistoryDatabase.swift) | SQLite schema、校验、事务、精确计数和受保护文件访问。 |
+| [ProfileTrafficStore.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/Stores/ProfileTrafficStore.swift) | 会话增量、核心归零、持久化、定时保存与重试。 |
+| [AppStore.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/Stores/AppStore.swift) | ready/stats/stop 接入、统计页导航；旧套餐模块按需初始化。 |
+| [GoConnectApp.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/App/GoConnectApp.swift) | 退出时保存待写历史。 |
+| [TrafficHistoryView.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/Views/TrafficHistoryView.swift) / [TrafficUsageCard.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/Sources/GoConnect/Views/TrafficUsageCard.swift) | 统计页与连接页摘要，原生 Charts、选择器、时段导航和明细。 |
 | ContentView / ConnectionView / SubscriptionsView / ProfilesView | 导航、摘要替换、移除套餐展示及线路统计入口。 |
-| [preview_ui.swift](../script/preview_ui.swift) | 明天隔离预览的合成流量样本及统计页场景；样本不在生产源文件中。 |
+| [preview_ui.swift](https://github.com/williamhsu218/goconnect/blob/v2.2.14/script/preview_ui.swift) | 明天隔离预览的合成流量样本及统计页场景；样本不在生产源文件中。 |
 
 SQLite 链接到 macOS 系统库，没有下载或打包新的第三方数据库组件。技术依据：[Apple Swift Charts](https://developer.apple.com/documentation/charts)、[SQLite UPSERT](https://www.sqlite.org/lang_upsert.html)。
 

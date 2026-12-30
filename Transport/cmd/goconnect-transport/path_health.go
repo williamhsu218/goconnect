@@ -246,19 +246,23 @@ func physicalProbeDial(network originalNetwork) (contextDial, []pathProbeEndpoin
 }
 
 func physicalSocketDialer(index int, ipv6 bool) *net.Dialer {
+	return &net.Dialer{ControlContext: func(_ context.Context, _, _ string, conn syscall.RawConn) error {
+		return bindSocketToInterface(conn, index, ipv6)
+	}}
+}
+
+func bindSocketToInterface(conn syscall.RawConn, index int, ipv6 bool) error {
 	level, option := unix.IPPROTO_IP, unix.IP_BOUND_IF
 	if ipv6 {
 		level, option = unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF
 	}
-	return &net.Dialer{ControlContext: func(_ context.Context, _, _ string, conn syscall.RawConn) error {
-		var bindErr error
-		if err := conn.Control(func(fd uintptr) {
-			bindErr = unix.SetsockoptInt(int(fd), level, option, index)
-		}); err != nil {
-			return err
-		}
-		return bindErr
-	}}
+	var bindErr error
+	if err := conn.Control(func(fd uintptr) {
+		bindErr = unix.SetsockoptInt(int(fd), level, option, index)
+	}); err != nil {
+		return err
+	}
+	return bindErr
 }
 
 func newPathProbeClient(dial contextDial) *http.Client {

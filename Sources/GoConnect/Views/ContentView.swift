@@ -114,7 +114,6 @@ struct ContentView: View {
         case .connection: ConnectionView(store: store)
         case .profiles: ProfilesView(store: store)
         case .subscriptions: SubscriptionsView(store: store)
-        case .traffic: TrafficHistoryView(store: store)
         case .applications: ApplicationsView(store: store)
         case .exclusions: ApplicationsView(store: store, excluded: true)
         case .directRules: DirectRulesView(store: store)
@@ -191,7 +190,6 @@ struct ContentView: View {
 private enum WorkspaceSection: String, CaseIterable {
     case connection = "连接"
     case lines = "线路节点"
-    case traffic = "流量统计"
     case routing = "分流规则"
     case diagnostics = "诊断"
 
@@ -205,7 +203,6 @@ private enum WorkspaceSection: String, CaseIterable {
         switch self {
         case .connection: [.connection]
         case .lines: [.subscriptions, .profiles]
-        case .traffic: [.traffic]
         case .routing: [.applications, .exclusions, .directRules]
         case .diagnostics: [.diagnostics]
         }

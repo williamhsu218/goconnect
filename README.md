@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.14/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
+  <img src="https://raw.githubusercontent.com/williamhsu218/goconnect/v2.2.15/Packaging/GoConnect.png" alt="GoConnect Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">GoConnect</h1>
 
 <p align="center">
   面向 Apple Silicon Mac 的原生网络代理与 AnyConnect 客户端<br />
-  <strong>当前版本 v2.2.14（Build 99）</strong>
+  <strong>当前正式版 v2.2.15（Build 100）</strong>
 </p>
 
 ---
@@ -17,11 +17,11 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 应用支持接入用户自备的 AnyConnect VPN 服务凭据，或 Clash YAML 格式的 HTTPS 订阅，也可导入本地 Clash YAML 文件。支持 VLESS + REALITY 的 TCP（含 Vision）和 gRPC 线路。**GoConnect 不提供 VPN 服务、节点、账号或订阅**，需要使用你自己的服务。
 
-**2.2.14 共享流量更新**　首页可查看并刷新当前节点的 VPS 共享用量估算。在「设置 → 通用」中可以选择自动刷新间隔，默认关闭。订阅管理中可查看统计起点与下次重置时间。详见[更新说明](docs/RELEASE_2.2.14.md)。
+**2.2.15 正式版**　首页保留实时网速和 VPS 共享估算，移除本机历史用量卡片和流量统计页。旧版的历史文件保留在原处。修复 FakeIP 环境下两份内置国内规则集无法在线下载的问题。详见[变更说明](docs/RELEASE_2.2.15.md)。
 
 ## 核心特性
 
-- **原生界面**。连接、线路节点、流量统计、分流规则和诊断各有独立标签页。界面支持 Liquid Glass、浅色和深色外观，并记住手动调整的窗口大小。菜单栏可查看实时状态。
+- **原生界面**。连接、线路节点、分流规则和诊断各有独立标签页。界面支持 Liquid Glass、浅色和深色外观，并记住手动调整的窗口大小。菜单栏可查看实时状态。
 - **可选菜单栏速率**：新单色路径图标保留连接状态，快捷菜单可直接打开“设置…”（⌘,）；在设置中开启“显示网络速率”，可选下行与上行、仅下行或仅上行，默认关闭。双向上下两行、单向居中一行，保留 KB/s、MB/s 等单位的紧凑排版，固定最大宽度并收紧外侧留白；悬停显示完整数值，实时速率变化不带动邻近菜单项，偏好自动保留。
 - **按名单代理与全局模式**：
   - 选择“**按名单代理**”，在“代理名单”中添加应用或独立 CLI 服务，其余应用保持直连。CLI 可选固定入口，连接时解析实际可执行文件的完整路径；连接期间升级独立 CLI 后需重新连接。1.0.16 增加按活跃启动链、会话用户及签名核实的包外 Helper / 内置 CLI 覆盖，独立 CLI 与直连例外仍优先；无关 App、共享解释器及无法核实的进程不自动继承。
@@ -30,11 +30,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 - **HY2 可靠 DNS**：经过 HY2 代理的公网 UDP DNS 查询由节点内核转为经所选线路发送的 DoH，减少 UDP 回程丢包导致的解析超时。节点内部可靠解析继续保留，其他 UDP 保持原有路径。
 - **按模式区分 DNS**：全局模式的公网域名默认经代理 DoH；按名单代理模式先返回本地映射，再随应用连接的出口解析，名单内走代理、名单外使用原网络 DNS。已有直连例外、本地域名和专用解析域继续保留。1.0.15 修复延迟解析与 CIDR/LAN/主线路网段规则漏匹配，保留名单内外的 DNS 去向；停止返回虚拟 ULA IPv6，避免公网网站误触发浏览器本地网络权限；真实内网 IPv6 保留。临时 DNS 记录随连接撤销，不改写网络偏好。
 - **公司网络** 在「设置 → 高级 → 公司网络」配置一次网段和域名。HY2 或 VLESS 主线路在线时，可切换关闭、公司内网直连和公司副 VPN，也可选择本次使用的 AnyConnect 线路。切换时保留原有直连设置，本地例外须单独确认。公司副连接支持 IPv4 和 TCP。详见[使用说明和验收范围](docs/COMPANY_NETWORK_ACCESS_2026-12-14.md)。
-- **本机流量观测**：
-  - 连接页显示当前上下行速率；按线路记录上传、下载及合计用量。
-  - 分时、日、月、年均可用柱状图浏览。将鼠标移到柱子上即可查看该时段的下载、上传和合计，也可展开明细。
-  - 可以在流量页浏览其它线路的历史记录，当前连接继续使用原线路。
-  - *说明：此统计来自本机 GoConnect 的采样记录，不是服务商剩余套餐余额；不包含其他设备、其他客户端或开始记录前的历史，采样、协议开销与服务商计费也可能存在差异。*
+- **实时网速与共享用量**。连接页显示上下行速率，连接详情可查看本次会话的收发量，菜单栏可按需显示实时网速。支持共享估算的订阅会在首页显示 VPS 用量，可手动刷新，也可在「设置 → 通用」中选择自动刷新间隔。
 - **内置安全在线更新**：
   - 自 v1.0.1 起集成 Sparkle 签名更新体系，安装包与更新发布 Feed 均具备独立 Ed25519 签名校验。
   - 检查、下载与验签可使用当前 VPN；确认安装重启后，才正常断开连接并交接安装。
@@ -48,9 +44,9 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ### 获取应用
 
-- **本版更新**：[首页共享流量与订阅刷新](docs/RELEASE_2.2.14.md)
-- **发布验收** [签名、升级测试与附件校验](docs/PUBLISH_2.2.14_2026-12-29.md)
-- **最新发布包**：[GoConnect-2.2.14-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.14/GoConnect-2.2.14-macos-arm64.zip)
+- **2.2.15 正式版更新**　[本机历史用量调整与国内规则集下载修复](docs/RELEASE_2.2.15.md)
+- **发布验收**　[版本记录与附件校验](docs/README.md)
+- **最新发布包**：[GoConnect-2.2.15-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.15/GoConnect-2.2.15-macos-arm64.zip)
 - **完整发布页**：[GitHub Releases / Latest](https://github.com/williamhsu218/goconnect/releases/latest)
 
 ### 首次安装与权限
@@ -81,7 +77,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ## 边界与已知限制
 
-2.2.14 的共享估算需要订阅服务提供数据，统计整机所有设备和服务的收发流量，实际计费以服务商账单为准。详见[统计与刷新说明](docs/DIAGNOSTICS.md#订阅管理里的共享用量估算)。
+共享估算需要订阅服务提供数据，统计整机所有设备和服务的收发流量，实际计费以服务商账单为准。详见[统计与刷新说明](docs/DIAGNOSTICS.md#订阅管理里的共享用量估算)。
 
 2.2.13 已通过隔离测试，包括本机 HY2 连接失效后的恢复。真实线路测速、系统接管下的上游恢复和新版在线更新弹窗仍需实机验证。现有长连接可能中断。建议先保存草稿和备份配置，待方便断开 VPN 时确认安装，再到「诊断」升级配套网络服务。详见[验证范围](docs/P1_NETWORK_STABILITY_2026-12-28.md)。
 
@@ -94,16 +90,16 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 
 ## 隐私与数据安全
 
-- **本地存储**：线路配置、订阅缓存与流量历史保存在本机；订阅缓存可能包含节点凭据。
+- **本地存储**。线路配置和订阅缓存保存在本机，订阅缓存可能包含节点凭据。2.2.15 起停止读写本机流量历史，原有记录不会自动删除。
 - **凭据管理**：AnyConnect 密码仅在用户主动勾选“记住密码”时写入系统钥匙串（macOS Keychain）。
 - **外部请求**：GoConnect 不会把你的线路配置上传到本项目。连接、订阅更新、节点测试及 GitHub 软件更新会访问各自的服务；节点测试通过物理网卡访问节点及连通性测试地址，展示最近五次有效测试的成功率。CLI 检测仅在点击后经当前代理线路向选定服务发送匿名 HTTPS 请求。「原网络 HTTPS」诊断会向阿里云、Cloudflare 或 Google 的固定地址发出 HTTPS 连通性请求。系统 DNS 保护及 HY2 节点内公网 DNS 解析会经所选节点访问 Cloudflare 和 Google 的 DoH 服务。
 - **问题反馈**：提交 Issue 或日志前移除密码、节点凭据、完整订阅链接及公司服务器信息。
 
 ## 源码构建与许可协议
 
-- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.14 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.14) · [构建说明](docs/BUILD.md)
+- **源码构建**。检出正式版 tag，按构建说明操作。普通源码构建默认采用 ad-hoc 签名，应用内更新禁用。 [v2.2.15 源码](https://github.com/williamhsu218/goconnect/tree/v2.2.15) · [构建说明](docs/BUILD.md)
 - **版本与发布规范**：版本更新机制详见 [docs/UPDATES.md](docs/UPDATES.md)，发布规范详见 [docs/RELEASING.md](docs/RELEASING.md)。
-- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.14/THIRD_PARTY.md)
+- **第三方许可**。OpenConnect、Mihomo 与 Sparkle 等组件分别适用各自许可。GoConnect 自有代码尚未指定独立开源许可证。 [THIRD_PARTY.md](https://github.com/williamhsu218/goconnect/blob/v2.2.15/THIRD_PARTY.md)
 
 ## 问题与反馈
 

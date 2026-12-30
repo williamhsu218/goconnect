@@ -5,10 +5,10 @@ import GoConnectCore
 import UniformTypeIdentifiers
 
 enum Page: String, CaseIterable, Identifiable {
-    case connection = "连接", profiles = "线路配置", subscriptions = "订阅管理", traffic = "流量统计"
+    case connection = "连接", profiles = "线路配置", subscriptions = "订阅管理"
     case applications = "代理应用与服务", exclusions = "直连 App", directRules = "直连域名与 IP", diagnostics = "诊断"
     var id: String { rawValue }
-    var icon: String { switch self { case .connection: "network"; case .profiles: "server.rack"; case .subscriptions: "square.stack.3d.up"; case .traffic: "chart.bar.xaxis"; case .applications: "square.grid.2x2"; case .exclusions: "arrow.triangle.branch"; case .directRules: "globe"; case .diagnostics: "waveform.path.ecg" } }
+    var icon: String { switch self { case .connection: "network"; case .profiles: "server.rack"; case .subscriptions: "square.stack.3d.up"; case .applications: "square.grid.2x2"; case .exclusions: "arrow.triangle.branch"; case .directRules: "globe"; case .diagnostics: "waveform.path.ecg" } }
 }
 
 struct ActivityEntry: Identifiable {
@@ -144,8 +144,6 @@ final class AppStore {
         legacyYunyooUsage = value
         return value
     }
-    let trafficHistory: ProfileTrafficStore
-    var trafficProfileID: UUID?
     let file: ConfigurationFile
     private let diagnostics: FaultDiagnostics
 
@@ -171,15 +169,20 @@ final class AppStore {
         let base = dataDirectory ?? ProcessInfo.processInfo.environment["GOCONNECT_DATA_DIR"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(Product.bundleID)
         file = ConfigurationFile(url: base.appendingPathComponent("configuration.json"))
-        trafficHistory = ProfileTrafficStore(file: base.appendingPathComponent("traffic-history.sqlite"))
         legacyYunyooUsage = yunyooUsageStore
         let quarantineURL = base.appendingPathComponent("network-quarantine.json")
         if let data = try? Data(contentsOf: quarantineURL) {
             recoveryRequired = (try? JSONDecoder().decode(NetworkQuarantine.self, from: data).applies()) ?? true
         }
         nodeLatency = NodeLatencyStore(url: base.appendingPathComponent("node-latency.json"))
-        do { configuration = try file.load() }
-        catch { configurationReadable = false; show(error.localizedDescription, error: true) }
+        do {
+            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            configuration = try file.load()
+        } catch {
+            configurationReadable = false
+            show(error.localizedDescription, error: true)
+        }
         transport.onEvent = { [weak self] event in self?.handle(event) }
         proxyFront.onEvent = { [weak self] event in self?.handleProxyFront(event) }
         route.onState = { [weak self] state in self?.handleRoute(state) }
@@ -327,10 +330,6 @@ final class AppStore {
         return false
     }
     var busy: Bool { networkRecoveryActive || passwordRequested || networkService.working || !["idle", "failed"].contains(phase) }
-    func showTraffic(for id: UUID) {
-        trafficProfileID = id
-        navigate(to: .traffic)
-    }
     var statusTitle: String {
         switch phase {
         case "connecting": "正在建立隧道"
@@ -603,7 +602,6 @@ final class AppStore {
             }
             pathHealth = nil
             testOnly = test; routeReported = false; stopFailed = false; routeSnapshot = nil; connectedAt = nil; addresses = []; received = 0; sent = 0
-            trafficHistory.endSession()
             resetSessionMetrics()
             disconnectReason = .unknown; unexpectedDisconnectReported = false
             disconnectRecoverySuggestion = nil
@@ -710,7 +708,6 @@ final class AppStore {
         companyAccessIssue = nil
         companyLocalApproval = []
         companyReservation = nil
-        trafficHistory.endSession()
         publicIPChecker.stop(); publicIPChecking = false; publicIP = nil; publicIPCheckedAt = nil
         trafficAvailable = false; pathHealth = nil
         connectionGeneration = UUID()
@@ -963,9 +960,6 @@ final class AppStore {
             let active = runtimeConfiguration
             defer { startingRules = nil; proxyScope = nil }
             socksPort = port; addresses = event.addresses ?? []; connectedAt = Date()
-            if !testOnly {
-                trafficHistory.beginSession(profileID: active.activeProfileID, name: active.activeConnection.displayName)
-            }
             if testOnly { phase = "testing"; show(active.activeConnection.subscription == nil ? "VPN 隧道已建立；应用分流尚未启用。" : "节点代理已就绪，尚未启用 App 分流。") }
             else if active.activeConnection.localProxyOnly {
                 do {
@@ -1006,7 +1000,6 @@ final class AppStore {
             self.received = received; self.sent = sent
             downloadRate = rates.download; uploadRate = rates.upload
             trafficAvailable = true; trafficUpdatedAt = now
-            if !testOnly { trafficHistory.consume(received: received, sent: sent, at: now) }
         case "stats_unavailable":
             guard connectedAt != nil, ["authorizing", "connected", "reconnecting", "testing"].contains(phase) else { return }
             trafficAvailable = false

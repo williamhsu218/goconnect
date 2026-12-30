@@ -193,7 +193,7 @@ struct PreferencesView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("配置与本地数据")
-                    Text("线路配置、订阅缓存与本机流量库")
+                    Text("线路配置与订阅缓存")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

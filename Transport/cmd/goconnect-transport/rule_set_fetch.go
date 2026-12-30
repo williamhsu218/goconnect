@@ -46,6 +46,76 @@ func checkRuleSetDial(_ context.Context, _, address string, _ syscall.RawConn) e
 	return nil
 }
 
+// Keep these exact, public list URLs in sync with DomesticRuleSet.source.
+// Neither other GitHub paths nor custom hosts may dial a reserved address.
+const (
+	domesticRulesHost = "raw.githubusercontent.com"
+	domesticRulesBase = "https://" + domesticRulesHost + "/MetaCubeX/meta-rules-dat/meta/geo/"
+)
+
+func ruleSetDialControl(source string, bind func(netip.Addr, syscall.RawConn) error) func(context.Context, string, string, syscall.RawConn) error {
+	switch source {
+	case domesticRulesBase + "geosite/cn.list", domesticRulesBase + "geoip/cn.list":
+		return func(ctx context.Context, network, address string, conn syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err == nil && network == "tcp4" && ap.Port() == 443 && ruleSetMappingAddress(ap.Addr()) {
+				return bind(ap.Addr(), conn)
+			}
+			return checkRuleSetDial(ctx, network, address, conn)
+		}
+	default:
+		return checkRuleSetDial
+	}
+}
+
+// Mihomo allocates from network+4 through the address before broadcast.
+// The reserved TUN range and addresses outside these pools stay blocked.
+func ruleSetMappingAddress(ip netip.Addr) bool {
+	for _, pool := range managedDNSPools {
+		if pool.Contains(ip) {
+			first := pool.Addr().Next().Next().Next() // pool.Addr() is the gateway
+			return !ip.Less(first) && pool.Contains(ip.Next())
+		}
+	}
+	return false
+}
+
+// A reserved address alone is never evidence of FakeIP. Recheck the current
+// managed resolver's exact mapping and pin this socket to the verified tunnel
+// so a stale DNS entry cannot fall through to a physical network.
+func bindRuleSetMapping(ip netip.Addr, conn syscall.RawConn) error {
+	data, err := systemCommand("/usr/sbin/scutil", "--dns")
+	if err != nil {
+		return errInvalidRuleSet
+	}
+	resolvers, err := parseNativeResolvers(string(data))
+	if err != nil {
+		return errInvalidRuleSet
+	}
+	resolver, err := (managedDNSPlan{resolvers: resolvers}).defaultResolver()
+	if err != nil || !matchesRuleSetMapping(resolver, ip) {
+		return errInvalidRuleSet
+	}
+	device, err := routeInterface(ip.String())
+	if err != nil || !safeTunInterface.MatchString(device) || !strings.HasPrefix(device, "utun") {
+		return errInvalidRuleSet
+	}
+	iface, err := net.InterfaceByName(device)
+	if err != nil || iface.Index <= 0 || iface.Flags&net.FlagUp == 0 || verifyManagedTunAddresses(iface.Addrs()) != nil {
+		return errInvalidRuleSet
+	}
+	return bindSocketToInterface(conn, iface.Index, false)
+}
+
+func matchesRuleSetMapping(resolver nativeResolver, ip netip.Addr) bool {
+	if !ip.Is4() || len(resolver.servers) != 1 || resolver.servers[0] != netip.MustParseAddr("127.0.0.1") ||
+		resolver.port < 1024 || resolver.port > 65535 {
+		return false
+	}
+	port := uint16(resolver.port)
+	return managedDNSReady(port) == nil && verifyManagedDNSAnswer(port, domesticRulesHost+".", ip.As4()) == nil
+}
+
 func fetchRuleSet(ctx context.Context, raw string, transport http.RoundTripper) ([]byte, error) {
 	if !publicRuleSetURL(raw) {
 		return nil, errInvalidRuleSet
@@ -83,7 +153,7 @@ func ruleSetFetchCommand(ctx context.Context) error {
 	if err != nil || len(data) > 4096 || json.Unmarshal(data, &input) != nil {
 		return errInvalidRuleSet
 	}
-	dialer := net.Dialer{Timeout: 10 * time.Second, ControlContext: checkRuleSetDial}
+	dialer := net.Dialer{Timeout: 10 * time.Second, ControlContext: ruleSetDialControl(input.URL, bindRuleSetMapping)}
 	data, err = fetchRuleSet(ctx, input.URL, &http.Transport{DialContext: dialer.DialContext, TLSHandshakeTimeout: 10 * time.Second, MaxResponseHeaderBytes: 65536, DisableKeepAlives: true})
 	if err != nil {
 		return err

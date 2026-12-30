@@ -331,7 +331,14 @@ func hasPrivateResolver(name string, resolvers map[string]nativeResolver) bool {
 }
 
 func managedDNSReady(port uint16) error {
-	name := dnsmessage.MustNewName("goconnect-dns-ready.invalid.")
+	return verifyManagedDNSAnswer(port, "goconnect-dns-ready.invalid.", [4]byte{127, 0, 0, 1})
+}
+
+func verifyManagedDNSAnswer(port uint16, hostname string, want [4]byte) error {
+	name, err := dnsmessage.NewName(hostname)
+	if err != nil {
+		return err
+	}
 	q := dnsmessage.Message{Header: dnsmessage.Header{ID: 0x4743, RecursionDesired: true}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
 	wire, _ := q.Pack()
 	for _, network := range []string{"udp4", "tcp4"} {
@@ -369,7 +376,7 @@ func managedDNSReady(port uint16) error {
 		if answer.Unpack(response) != nil || !answer.Response || answer.ID != q.ID || answer.RCode != dnsmessage.RCodeSuccess || len(answer.Questions) != 1 || answer.Questions[0] != q.Questions[0] || len(answer.Answers) != 1 {
 			return errors.New("本机 DNS 未通过启动验证")
 		}
-		if a, ok := answer.Answers[0].Body.(*dnsmessage.AResource); !ok || a.A != [4]byte{127, 0, 0, 1} {
+		if a, ok := answer.Answers[0].Body.(*dnsmessage.AResource); !ok || a.A != want {
 			return errors.New("本机 DNS 回应不匹配")
 		}
 	}

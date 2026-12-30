@@ -31,8 +31,6 @@ struct ConnectionView: View {
                 Surface {
                     VStack(spacing: 0) {
                         ApplicationRoutingCard(store: store)
-                        Divider().padding(.vertical, 8)
-                        TrafficUsageCard(store: store)
                         if let source = store.homeUsageSubscription, let quota = source.quota {
                             Divider().padding(.vertical, 8)
                             HomeSharedTraffic(store: store, source: source, quota: quota)
@@ -48,7 +46,6 @@ struct ConnectionView: View {
     }
 }
 
-/// The per-server estimate is separate from the Mac's own traffic history.
 private struct HomeSharedTraffic: View {
     @Bindable var store: AppStore
     let source: Subscription
