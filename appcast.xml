@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>GoConnect updates</title>
+    <link>https://github.com/williamhsu218/goconnect/releases</link>
+    <description>GoConnect signed updates</description>
+    <item>
+      <title>GoConnect 2.2.15</title>
+      <pubDate>Wed, 30 Dec 2026 09:46:15 +0000</pubDate>
+      <sparkle:version>100</sparkle:version>
+      <sparkle:shortVersionString>2.2.15</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description>移除本机历史流量统计，保留实时网速、本次会话用量和 VPS 共享估算。旧记录保留在原处。修复 FakeIP 环境下国内规则集无法在线下载的问题。请先保存草稿，等方便断开 VPN 时再确认安装，更新后按诊断提示升级网络服务。</description>
+      <enclosure url="https://github.com/williamhsu218/goconnect/releases/download/v2.2.15/GoConnect-2.2.15-macos-arm64.zip" length="36995468" type="application/octet-stream" sparkle:edSignature="BR3T7C6R7PCiS+nXFfhPvRHatYM4sNg37nWDWyRD3kjRHibY4G6wF8rUfsAWESaGLc+EBaSFR/cpfxjeHeH6Cg=="></enclosure>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: doQbaSF+xIYq3HyX57fsoKi4kEB7NwjOKoRAXdiOXoPZUlSzTIycLblt8uLUiCxI5pAC0E9dVGIId1J0vIndCw==
+length: 1507
+-->
