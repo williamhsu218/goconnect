@@ -45,7 +45,7 @@ GoConnect 是一款使用原生 SwiftUI 构建的 macOS 网络连接与分流工
 ### 获取应用
 
 - **2.2.15 正式版更新**　[本机历史用量调整与国内规则集下载修复](docs/RELEASE_2.2.15.md)
-- **发布验收**　[版本记录与附件校验](docs/README.md)
+- **发布验收**　[签名、升级测试与附件校验](docs/PUBLISH_2.2.15_2026-12-30.md)
 - **最新发布包**：[GoConnect-2.2.15-macos-arm64.zip](https://github.com/williamhsu218/goconnect/releases/download/v2.2.15/GoConnect-2.2.15-macos-arm64.zip)
 - **完整发布页**：[GitHub Releases / Latest](https://github.com/williamhsu218/goconnect/releases/latest)
 
